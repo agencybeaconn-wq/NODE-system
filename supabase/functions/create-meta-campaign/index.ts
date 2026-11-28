@@ -1,30 +1,15 @@
-// Edge function: create-meta-campaign
-// Cria campanha + conjuntos + anúncios (modo hierárquico) na Meta.
-// Exige login da agência com permissão de escrita; o token é o do perfil dono
-// da conta (_shared/meta.ts), nunca vem do body. Chamado pelo chat (ChatContext)
-// e pelo lads-brain repassando o JWT do usuário.
+// @ts-ignore
 import { instrument } from "../_shared/logger.ts";
-import { z } from "https://esm.sh/zod@3.25.76";
-import {
-  createAdminClient,
-  errorResponse,
-  getAccountToken,
-  graphFetch,
-  HttpError,
-  META_API_VERSION,
-  metaZ,
-  requireAgency,
-} from "../_shared/meta.ts";
+import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
+// @ts-ignore
+import { createClient } from "https://esm.sh/@supabase/supabase-js@2.7.1";
+import { CircuitBreaker } from "../_shared/circuit-breaker.ts";
+import { Shield } from "../_shared/shield.ts";
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type"
 };
-// Campos validados; o resto do payload hierárquico segue como veio.
-const bodySchema = z.object({
-  accountId: metaZ.actId,
-  name: z.string().trim().min(1, "name é obrigatório.").max(400),
-  workspace_id: metaZ.uuid.nullish()
-}).passthrough();
+const META_API_VERSION = "v24.0"; // Atualizado para v24.0 conforme documentação
 // 🔧 HELPER: Check if a city/region key is valid (should be numeric)
 function isValidGeoKey(key) {
   if (!key) return false;
@@ -35,9 +20,9 @@ function isValidGeoKey(key) {
 // GLOBAL: No country priority - returns results for user/AI to choose
 async function searchGeoLocation(accessToken, query, type) {
   try {
-    const searchUrl = `https://graph.facebook.com/${META_API_VERSION}/search?type=adgeolocation&q=${encodeURIComponent(query)}&location_types=["${type}"]&limit=10`;
+    const searchUrl = `https://graph.facebook.com/${META_API_VERSION}/search?type=adgeolocation&q=${encodeURIComponent(query)}&location_types=["${type}"]&limit=10&access_token=${accessToken}`;
     console.log(`🔍 [GEO-FIX] Searching for ${type}: "${query}"`);
-    const response = await graphFetch(accessToken, searchUrl);
+    const response = await fetch(searchUrl);
     const data = await response.json();
     if (data.error) {
       console.error(`❌ [GEO-FIX] Search error:`, data.error);
@@ -78,8 +63,8 @@ async function validateAndFixGeoLocations(geoLocations, accessToken) {
   const verifyLocationType = async (key)=>{
     try {
       // Use the key to search and get actual type
-      const searchUrl = `https://graph.facebook.com/${META_API_VERSION}/search?type=adgeolocation&q=${encodeURIComponent(key)}&limit=5`;
-      const response = await graphFetch(accessToken, searchUrl);
+      const searchUrl = `https://graph.facebook.com/${META_API_VERSION}/search?type=adgeolocation&q=${encodeURIComponent(key)}&limit=5&access_token=${accessToken}`;
+      const response = await fetch(searchUrl);
       const data = await response.json();
       if (data.data && data.data.length > 0) {
         // Find exact match by key
@@ -186,32 +171,52 @@ async function validateAndFixGeoLocations(geoLocations, accessToken) {
   }
   return result;
 }
-Deno.serve(instrument("create-meta-campaign", async (req)=>{
+serve(instrument("create-meta-campaign", async (req)=>{
   if (req.method === "OPTIONS") {
     return new Response("ok", {
       headers: corsHeaders
     });
   }
-  const jsonHeaders = {
+  // Generate a randomized User-Agent for this execution to prevent fingerprinting
+  const shieldUserAgent = Shield.getRandomUserAgent();
+  const shieldHeaders = {
+    "User-Agent": shieldUserAgent,
+    "Accept": "application/json",
     "Content-Type": "application/json"
   };
   try {
-    const admin = createAdminClient();
-    let rawBody;
-    try {
-      rawBody = await req.json();
-    } catch {
-      throw new HttpError(400, "Corpo da requisição precisa ser JSON válido.");
+    const supabase = createClient(Deno.env.get("SUPABASE_URL") ?? "", Deno.env.get("SUPABASE_SERVICE_ROLE_KEY", {
+      db: {
+        schema: 'ads'
+      }
+    }) ?? "");
+    // Receber dados do frontend
+    const { accountId, name, objective, adsetName, optimizationGoal, billingEvent, bidAmount, targeting, status, structure, budget, pageId: providedPageId, page_id, instagram_actor_id, link_url, destinationUrl, call_to_action, creativeHashes, ad_copy, tracking, mode, campaign: nestedCampaign // Estrutura aninhada para modo hierárquico
+     } = await req.json();
+    if (!accountId || !name) {
+      throw new Error("Dados incompletos: accountId e name são obrigatórios.");
     }
-    const parsed = bodySchema.safeParse(rawBody);
-    if (!parsed.success) throw new HttpError(400, "Dados incompletos: accountId e name são obrigatórios.", parsed.error.flatten());
-    const ctx = await requireAgency(req, admin, { write: true, workspaceId: parsed.data.workspace_id });
-    // Receber dados do frontend (accountId já normalizado para act_<n>)
-    const { accountId, name, page_id, pageId: providedPageId, instagram_actor_id, link_url, destinationUrl, call_to_action, mode, campaign: nestedCampaign // Estrutura aninhada para modo hierárquico
-     } = parsed.data as any;
-    const apiAccountId = accountId;
+    // 1. Buscar token da conta (otimizado: query única com OR)
+    const accountIdWithPrefix = accountId.startsWith('act_') ? accountId : `act_${accountId}`;
     const accountIdWithoutPrefix = accountId.replace(/^act_/, '');
-    const { token: accessToken } = await getAccountToken(admin, ctx.workspaceId, apiAccountId);
+    // 🚀 OPTIMIZED: Single query with OR instead of 3 sequential queries
+    const { data: accounts, error: accountError } = await supabase.from("ad_accounts").select("access_token, id, connection_id").or(`id.eq.${accountId},id.eq.${accountIdWithPrefix},id.eq.${accountIdWithoutPrefix}`).limit(1);
+    const account = accounts?.[0];
+    if (!account) {
+      console.error(`[CREATE] Conta não encontrada para IDs: ${accountId}, ${accountIdWithPrefix}, ${accountIdWithoutPrefix}`);
+      throw new Error("Conta de anúncios não encontrada ou sem token.");
+    }
+    if (!account.access_token) {
+      console.error(`[CREATE] Conta encontrada mas sem access_token:`, account.id);
+      throw new Error("Conta de anúncios sem token de acesso. Reconecte sua conta Meta.");
+    }
+    console.log(`[CREATE] Conta encontrada: ${account.id}`);
+    // 2. Formatar ID da conta (Garantir prefixo 'act_')
+    let apiAccountId = account.id;
+    if (!apiAccountId.startsWith('act_')) {
+      apiAccountId = `act_${apiAccountId}`;
+    }
+    const accessToken = account.access_token;
     const finalDestinationUrl = link_url || destinationUrl || "https://green-capital-growth.lovable.app";
     const finalPageId = page_id || providedPageId;
     // 🔍 DEBUG: Log raw instagram_actor_id before validation
@@ -236,8 +241,8 @@ Deno.serve(instrument("create-meta-campaign", async (req)=>{
       console.log(`📸 [INSTAGRAM] Buscando contas Instagram CONECTADAS para ${apiAccountId}...`);
       // 🔧 FIX: Use /connected_instagram_accounts instead of /instagram_accounts
       // The /connected_instagram_accounts endpoint returns accounts specifically authorized to run ads
-      const igCheckUrl = `https://graph.facebook.com/${META_API_VERSION}/${apiAccountId}/connected_instagram_accounts?fields=id,username`;
-      const igCheckRes = await graphFetch(accessToken, igCheckUrl);
+      const igCheckUrl = `https://graph.facebook.com/${META_API_VERSION}/${apiAccountId}/connected_instagram_accounts?fields=id,username&access_token=${accessToken}`;
+      const igCheckRes = await fetch(igCheckUrl);
       const igCheckData = await igCheckRes.json();
       if (igCheckData.data && Array.isArray(igCheckData.data) && igCheckData.data.length > 0) {
         authorizedInstagrams = igCheckData.data;
@@ -270,8 +275,8 @@ Deno.serve(instrument("create-meta-campaign", async (req)=>{
     if (finalPageId && verifiedInstagramActorId) {
       try {
         console.log(`🔗 [PAGE-IG-CHECK] Verificando vínculo entre Page ${finalPageId} e Instagram ${verifiedInstagramActorId}...`);
-        const pageUrl = `https://graph.facebook.com/${META_API_VERSION}/${finalPageId}?fields=instagram_business_account,connected_instagram_account`;
-        const pageRes = await graphFetch(accessToken, pageUrl);
+        const pageUrl = `https://graph.facebook.com/${META_API_VERSION}/${finalPageId}?fields=instagram_business_account,connected_instagram_account&access_token=${accessToken}`;
+        const pageRes = await fetch(pageUrl);
         const pageData = await pageRes.json();
         if (pageData.error) {
           console.warn(`⚠️ [PAGE-IG-CHECK] Falha ao ler dados da página: ${pageData.error.message}`);
@@ -313,6 +318,28 @@ Deno.serve(instrument("create-meta-campaign", async (req)=>{
       // Override finalPageId for hierarchical mode
       const effectivePageId = hierarchicalPageId;
       console.log(`[Create] 📄 Effective Page ID for this campaign: ${effectivePageId}`);
+      // ==========================================
+      // CIRCUIT BREAKER INITIALIZATION
+      // ==========================================
+      const connectionId = account.connection_id;
+      let circuitBreaker = null;
+      if (connectionId) {
+        // Fetch workspace_id for the connection logic
+        const { data: conn } = await supabase.from('fb_connections').select('workspace_id').eq('id', connectionId).single();
+        if (conn?.workspace_id) {
+          circuitBreaker = new CircuitBreaker(supabase, conn.workspace_id, connectionId);
+          console.log(`🛡️ [Shield] Circuit Breaker armed for connection ${connectionId}`);
+        }
+      } else {
+        console.warn(`⚠️ [Shield] No connection_id found for account. Circuit Breaker bypassed.`);
+      }
+      // Execute safely via Circuit Breaker (or directly if legacy)
+      const executeSafely = async (operation)=>{
+        if (circuitBreaker) {
+          return await circuitBreaker.execute(operation);
+        }
+        return await operation();
+      };
       // Generate timestamp for campaign name
       const timeString = new Date().toISOString().slice(0, 16).replace('T', ' ');
       // Objective mapping
@@ -377,11 +404,11 @@ Deno.serve(instrument("create-meta-campaign", async (req)=>{
         console.log(`[Create] ABO Mode: is_adset_budget_sharing_enabled = false`);
       }
       console.log(`[Create] Campaign Payload:`, JSON.stringify(hierarchyCampaignPayload));
-      const cmpRes = await graphFetch(accessToken, `https://graph.facebook.com/${META_API_VERSION}/${apiAccountId}/campaigns`, {
+      const cmpRes = await executeSafely(async ()=>await fetch(`https://graph.facebook.com/${META_API_VERSION}/${apiAccountId}/campaigns?access_token=${accessToken}`, {
           method: "POST",
-          headers: jsonHeaders,
+          headers: shieldHeaders,
           body: JSON.stringify(hierarchyCampaignPayload)
-        });
+        }));
       const cmpData = await cmpRes.json();
       console.log(`[Create] Campaign Response:`, JSON.stringify(cmpData));
       if (cmpData.error) {
@@ -405,7 +432,7 @@ Deno.serve(instrument("create-meta-campaign", async (req)=>{
       if (hierarchyCampaignPayload.objective === 'PRODUCT_CATALOG_SALES') {
         try {
           // Fetch account's catalogs
-          const catalogRes = await graphFetch(accessToken, `https://graph.facebook.com/${META_API_VERSION}/${accountIdWithoutPrefix}/product_catalogs`);
+          const catalogRes = await fetch(`https://graph.facebook.com/${META_API_VERSION}/${accountIdWithoutPrefix}/product_catalogs?access_token=${accessToken}`);
           const catalogData = await catalogRes.json();
           if (catalogData.data && catalogData.data.length > 0) {
             const catalogId = catalogData.data[0].id;
@@ -791,7 +818,7 @@ Deno.serve(instrument("create-meta-campaign", async (req)=>{
             try {
               const catalogId = nestedCampaign.productCatalogId;
               if (catalogId) {
-                const setsRes = await graphFetch(accessToken, `https://graph.facebook.com/${META_API_VERSION}/${catalogId}/product_sets?fields=id,name`);
+                const setsRes = await fetch(`https://graph.facebook.com/${META_API_VERSION}/${catalogId}/product_sets?fields=id,name&access_token=${accessToken}`);
                 const setsData = await setsRes.json();
                 if (setsData?.data?.length > 0) {
                   const allProductsSet = setsData.data.find((ps)=>ps.name?.toLowerCase().includes('all') || ps.name?.toLowerCase().includes('todos')) || setsData.data[0];
@@ -815,7 +842,7 @@ Deno.serve(instrument("create-meta-campaign", async (req)=>{
           if (resolvedPixelId) {
             try {
               // Fetch all pixels from this account
-              const pixelRes = await graphFetch(accessToken, `https://graph.facebook.com/${META_API_VERSION}/${apiAccountId}/adspixels?fields=id,name`);
+              const pixelRes = await fetch(`https://graph.facebook.com/${META_API_VERSION}/${apiAccountId}/adspixels?fields=id,name&access_token=${accessToken}`);
               const pixelData = await pixelRes.json();
               if (pixelData?.data?.length > 0) {
                 const accountPixelIds = pixelData.data.map((p)=>p.id);
@@ -866,7 +893,7 @@ Deno.serve(instrument("create-meta-campaign", async (req)=>{
             const needsPixelForGoal = optGoal === 'OFFSITE_CONVERSIONS' || optGoal === 'PURCHASE';
             if (requiresPixel && needsPixelForGoal) {
               try {
-                const pixelRes = await graphFetch(accessToken, `https://graph.facebook.com/${META_API_VERSION}/${apiAccountId}/adspixels?fields=id`);
+                const pixelRes = await fetch(`https://graph.facebook.com/${META_API_VERSION}/${apiAccountId}/adspixels?fields=id&access_token=${accessToken}`);
                 const pixelData = await pixelRes.json();
                 if (pixelData?.data?.[0]?.id) {
                   adSetPayload.promoted_object = {
@@ -895,11 +922,11 @@ Deno.serve(instrument("create-meta-campaign", async (req)=>{
       const adSetResults = await processBatch(nestedCampaign.adSets || [], async (adSet, adSetIndex)=>{
         try {
           const { adSetPayload, locationDisplay } = await buildAdSetPayload(adSet, adSetIndex);
-          const adSetRes = await graphFetch(accessToken, `https://graph.facebook.com/${META_API_VERSION}/${apiAccountId}/adsets`, {
+          const adSetRes = await executeSafely(async ()=>await fetch(`https://graph.facebook.com/${META_API_VERSION}/${apiAccountId}/adsets?access_token=${accessToken}`, {
               method: "POST",
-              headers: jsonHeaders,
+              headers: shieldHeaders,
               body: JSON.stringify(adSetPayload)
-            });
+            }));
           const adSetData = await adSetRes.json();
           if (adSetData.error) {
             // 🔍 DETAILED ERROR LOGGING: Show exactly what failed
@@ -1068,11 +1095,11 @@ Deno.serve(instrument("create-meta-campaign", async (req)=>{
               object_story_spec
             }
           };
-          const adRes = await graphFetch(accessToken, `https://graph.facebook.com/${META_API_VERSION}/${apiAccountId}/ads`, {
+          const adRes = await executeSafely(async ()=>await fetch(`https://graph.facebook.com/${META_API_VERSION}/${apiAccountId}/ads?access_token=${accessToken}`, {
               method: "POST",
-              headers: jsonHeaders,
+              headers: shieldHeaders,
               body: JSON.stringify(adPayload)
-            });
+            }));
           const adData = await adRes.json();
           if (adData.error) {
             console.error(`[Batch] ❌ Ad "${adName}" failed: ${adData.error.message}`);
@@ -1154,10 +1181,9 @@ Deno.serve(instrument("create-meta-campaign", async (req)=>{
     throw new Error("Modo hierárquico não especificado. Use mode: 'hierarchical' com campaign object.");
   // Legacy Flat Mode code removed - unified into Hierarchical Batch Processor
   } catch (error) {
-    if (error instanceof HttpError) return errorResponse(error, "create-meta-campaign");
-    console.error("[Create Campaign] Erro Geral:", error instanceof Error ? error.message : String(error));
+    console.error("[Create Campaign] Erro Geral:", error);
     return new Response(JSON.stringify({
-      error: error instanceof Error ? error.message : String(error)
+      error: error.message
     }), {
       status: 200,
       headers: {

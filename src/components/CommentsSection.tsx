@@ -6,7 +6,6 @@ import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Textarea } from '@/components/ui/textarea';
 import { useToast } from '@/hooks/use-toast';
-import { getEdgeErrorMessage } from '@/lib/edgeError';
 import {
     MessageCircle,
     ThumbsUp,
@@ -62,7 +61,7 @@ const formatTimeAgo = (dateStr: string) => {
 };
 
 export function CommentsSection({ adId, postId, insightType, initialComments }: CommentsSectionProps) {
-    const { selectedAccountId, workspaceId } = useDashboard();
+    const { selectedAccountId } = useDashboard();
     const { toast } = useToast();
 
     const [comments, setComments] = useState<Comment[]>([]);
@@ -92,7 +91,7 @@ export function CommentsSection({ adId, postId, insightType, initialComments }: 
         if (adId || postId) {
             loadComments();
         }
-    }, [adId, postId, initialComments, selectedAccountId]);
+    }, [adId, postId, initialComments]);
 
     const loadComments = async () => {
         // Mock data logic
@@ -156,25 +155,17 @@ export function CommentsSection({ adId, postId, insightType, initialComments }: 
             return;
         }
 
-        // O token é o do perfil dono da conta do anúncio: sem conta ativa não há o que ler.
-        if (!selectedAccountId) {
-            setComments([]);
-            return;
-        }
-
         setIsLoading(true);
         try {
             const { data, error } = await supabase.functions.invoke('fetch-ad-comments', {
                 body: {
                     adId,
                     postId,
-                    limit: 50,
-                    adAccountId: selectedAccountId,
-                    ...(workspaceId ? { workspace_id: workspaceId } : {})
+                    limit: 50
                 }
             });
 
-            if (error) throw new Error(await getEdgeErrorMessage(error, 'Não foi possível carregar os comentários.'));
+            if (error) throw error;
 
             setComments(data?.comments || []);
         } catch (err: any) {
@@ -194,10 +185,6 @@ export function CommentsSection({ adId, postId, insightType, initialComments }: 
 
     const handleReply = async (commentId: string) => {
         if (!replyText.trim()) return;
-        if (!selectedAccountId) {
-            toast({ title: 'Selecione a conta de anúncio', description: 'Escolha a conta da loja no topo da tela para responder.', variant: 'destructive' });
-            return;
-        }
 
         setIsSendingReply(true);
         try {
@@ -205,12 +192,11 @@ export function CommentsSection({ adId, postId, insightType, initialComments }: 
                 body: {
                     commentId,
                     message: replyText,
-                    adAccountId: selectedAccountId,
-                    ...(workspaceId ? { workspace_id: workspaceId } : {})
+                    adAccountId: selectedAccountId
                 }
             });
 
-            if (error) throw new Error(await getEdgeErrorMessage(error, 'Não foi possível publicar a resposta.'));
+            if (error) throw error;
 
             toast({
                 title: 'Resposta enviada!',
@@ -377,8 +363,21 @@ export function CommentsSection({ adId, postId, insightType, initialComments }: 
                     <div key={comment.id} className="p-4">
                         {/* Main Comment */}
                         <div className={`flex gap-3 border-l-4 pl-3 ${getSentimentColor(comment.sentiment)}`}>
-                            {/* Avatar só com a inicial: o navegador não fala com a Graph da Meta. */}
-                            <div className="w-10 h-10 rounded-full bg-gradient-to-br from-blue-500 to-purple-500 flex items-center justify-center text-white font-bold text-sm flex-shrink-0">
+                            {/* Avatar - Use FB profile picture if ID available */}
+                            {comment.from?.id && comment.from.id !== 'unknown' ? (
+                                <img
+                                    src={`https://graph.facebook.com/${comment.from.id}/picture?type=small`}
+                                    alt={comment.from?.name || 'User'}
+                                    className="w-10 h-10 rounded-full flex-shrink-0 bg-muted"
+                                    onError={(e) => {
+                                        // Fallback to letter avatar on error
+                                        const target = e.target as HTMLImageElement;
+                                        target.style.display = 'none';
+                                        target.nextElementSibling?.classList.remove('hidden');
+                                    }}
+                                />
+                            ) : null}
+                            <div className={`w-10 h-10 rounded-full bg-gradient-to-br from-blue-500 to-purple-500 flex items-center justify-center text-white font-bold text-sm flex-shrink-0 ${comment.from?.id && comment.from.id !== 'unknown' ? 'hidden' : ''}`}>
                                 {comment.from?.name?.charAt(0).toUpperCase() || '?'}
                             </div>
 

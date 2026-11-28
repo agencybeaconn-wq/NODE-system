@@ -15,115 +15,8 @@ import { useWhatsApp } from '@/hooks/useWhatsApp';
 import { useDashboardData } from '@/dashboard/hooks/useDashboardData';
 import { DateRangeFilter, KpiTopCards, CommissionCard, InvestmentMetricsGrid, PerformanceChart } from '@/dashboard/blocks';
 import { formatCurrencyBRL } from '@/lib/formatters';
-import { Link } from 'react-router-dom';
-import { Badge } from '@/components/ui/badge';
-import { Table, TableBody, TableCell, TableFooter, TableHead, TableHeader, TableRow } from '@/components/ui/table';
-import type { AccountBreakdown } from '@/hooks/useClientMetrics';
 
 export type OverviewDateRange = 'today' | '7d' | 'month' | 'custom';
-
-/**
- * Painel Meta da loja conta por conta + total (valores já em BRL).
- * Contas de BMs diferentes com o mesmo pixel contam a mesma compra: o aviso
- * vem do servidor e a receita real continua sendo a da loja.
- */
-const MetaAccountsBreakdown = ({ accounts, warning, isLoading, isClient }: {
-    accounts: AccountBreakdown[];
-    warning: string | null;
-    isLoading: boolean;
-    isClient: boolean;
-}) => {
-    const total = accounts.reduce(
-        (acc, a) => ({
-            spend: acc.spend + a.spend,
-            value: acc.value + a.conversionValue,
-            conversions: acc.conversions + a.conversions,
-        }),
-        { spend: 0, value: 0, conversions: 0 },
-    );
-    const statusLabel: Record<AccountBreakdown['status'], string> = {
-        ok: '',
-        sem_perfil: 'Sem perfil conectado',
-        erro: 'Erro na leitura',
-    };
-
-    return (
-        <Card className="bg-card border-border text-card-foreground shadow-none rounded-2xl">
-            <CardHeader className="pb-2 flex flex-row items-center justify-between gap-4">
-                <CardTitle className="text-sm font-bold text-muted-foreground">Meta Ads por conta</CardTitle>
-                {isLoading && <Loader2 className="w-4 h-4 animate-spin text-muted-foreground" />}
-            </CardHeader>
-            <CardContent className="px-2 sm:px-6 pb-4 pt-0">
-                <div className="overflow-x-auto">
-                    <Table>
-                        <TableHeader>
-                            <TableRow className="hover:bg-transparent">
-                                <TableHead>Conta</TableHead>
-                                <TableHead className="text-right">Investimento</TableHead>
-                                <TableHead className="text-right">Valor de conversão</TableHead>
-                                <TableHead className="text-right">Conversões</TableHead>
-                                <TableHead className="text-right">ROAS</TableHead>
-                            </TableRow>
-                        </TableHeader>
-                        <TableBody>
-                            {accounts.map((a) => (
-                                <TableRow key={a.accountId}>
-                                    <TableCell className="min-w-[180px]">
-                                        <div className="flex flex-col gap-0.5">
-                                            <span className="font-medium text-foreground truncate">{a.name || a.accountId}</span>
-                                            <span className="text-[11px] text-muted-foreground truncate">
-                                                {a.businessName ? `${a.businessName} · ` : ''}{a.accountId}
-                                            </span>
-                                            <div className="flex flex-wrap gap-1 mt-0.5">
-                                                {a.currency !== 'BRL' && (
-                                                    <Badge variant="outline" className="text-[10px] px-1.5 py-0">{a.currency} → BRL</Badge>
-                                                )}
-                                                {a.truncated && (
-                                                    <Badge variant="outline" className="text-[10px] px-1.5 py-0 text-amber-500 border-amber-500/40">Parcial</Badge>
-                                                )}
-                                                {a.status !== 'ok' && (
-                                                    <Badge
-                                                        variant="outline"
-                                                        className="text-[10px] px-1.5 py-0 text-red-500 border-red-500/40"
-                                                        title={isClient ? undefined : a.error ?? undefined}
-                                                    >
-                                                        {statusLabel[a.status]}
-                                                    </Badge>
-                                                )}
-                                            </div>
-                                        </div>
-                                    </TableCell>
-                                    <TableCell className="text-right font-mono-numbers">{a.status === 'ok' ? formatCurrencyBRL(a.spend) : '—'}</TableCell>
-                                    <TableCell className="text-right font-mono-numbers">{a.status === 'ok' ? formatCurrencyBRL(a.conversionValue) : '—'}</TableCell>
-                                    <TableCell className="text-right font-mono-numbers">{a.status === 'ok' ? a.conversions : '—'}</TableCell>
-                                    <TableCell className="text-right font-mono-numbers">{a.status === 'ok' && a.spend > 0 ? `${a.roas.toFixed(2)}x` : '—'}</TableCell>
-                                </TableRow>
-                            ))}
-                        </TableBody>
-                        <TableFooter>
-                            <TableRow className="hover:bg-transparent font-bold">
-                                <TableCell>Total</TableCell>
-                                <TableCell className="text-right font-mono-numbers">{formatCurrencyBRL(total.spend)}</TableCell>
-                                <TableCell className="text-right font-mono-numbers">{formatCurrencyBRL(total.value)}</TableCell>
-                                <TableCell className="text-right font-mono-numbers">{total.conversions}</TableCell>
-                                <TableCell className="text-right font-mono-numbers">{total.spend > 0 ? `${(total.value / total.spend).toFixed(2)}x` : '—'}</TableCell>
-                            </TableRow>
-                        </TableFooter>
-                    </Table>
-                </div>
-                {warning && <p className="text-xs text-amber-500 mt-3 px-2 sm:px-0">{warning}</p>}
-                {!isClient && accounts.some((a) => a.status === 'sem_perfil') && (
-                    <p className="text-xs text-muted-foreground mt-2 px-2 sm:px-0">
-                        Conta sem perfil do Facebook conectado não entra no total.{' '}
-                        <Link to="/connections" className="text-primary underline-offset-2 hover:underline active:opacity-70">
-                            Conectar perfil
-                        </Link>
-                    </p>
-                )}
-            </CardContent>
-        </Card>
-    );
-};
 
 interface OverviewCloneProps {
     /**
@@ -150,7 +43,7 @@ const OverviewClone = ({ topKpiSlot, clientIdOverride }: OverviewCloneProps = {}
         apiDates,
         selectedClientId,
         data: combinedMetrics,
-        chartsData, dailyBreakdown, metaAccounts, metaAccountsWarning, shopify, cartPandaSummary, orders,
+        chartsData, dailyBreakdown, shopify, cartPandaSummary, orders,
         clientData, isAgencyAggregateView, shopifyConnected,
         isLoading: isTopCardsLoading,
         isClientMetricsLoading, isCartPandaLoading,
@@ -550,16 +443,6 @@ const OverviewClone = ({ topKpiSlot, clientIdOverride }: OverviewCloneProps = {}
 
             {/* INVESTMENT METRICS GRID — 7 mini-cards (CPC / CTR / CPM / CPA / Vendas / Ticket / Conversões) */}
             <InvestmentMetricsGrid metrics={combinedMetrics} />
-
-            {/* META POR CONTA — loja com várias contas (ou conta com problema) mostra cada uma + total */}
-            {selectedClientId && (metaAccounts.length > 1 || metaAccounts.some((a) => a.status !== 'ok')) && (
-                <MetaAccountsBreakdown
-                    accounts={metaAccounts}
-                    warning={metaAccountsWarning}
-                    isLoading={isClientMetricsLoading}
-                    isClient={isClient}
-                />
-            )}
 
             {/* MIDDLE SECTION: CHART + WeeklyReport */}
             {/* Grid switch: 1 col se !isClient esconder o WeeklyReport, senão 4 cols c/ chart spanning 3 */}

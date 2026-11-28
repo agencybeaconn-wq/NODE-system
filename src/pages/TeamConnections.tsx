@@ -73,6 +73,16 @@ interface TeamMember {
     whatsapp_notifications?: boolean;
 }
 
+interface FBConnection {
+    id: string;
+    workspace_id: string;
+    profile_name: string;
+    fb_user_id: string;
+    is_patriarch: boolean;
+    connected_at: string;
+    expires_at?: string;
+}
+
 interface TeamConnectionsProps {
     embedded?: boolean;
 }
@@ -93,6 +103,7 @@ export default function TeamConnections({ embedded = false }: TeamConnectionsPro
     // Data state
     const [workspace, setWorkspace] = useState<Workspace | null>(null);
     const [members, setMembers] = useState<TeamMember[]>([]);
+    const [connections, setConnections] = useState<FBConnection[]>([]);
     const [isLoading, setIsLoading] = useState(true);
 
     // Dialog state
@@ -201,16 +212,10 @@ export default function TeamConnections({ embedded = false }: TeamConnectionsPro
                         // RLS may block access — proceed without client email filtering
                     }
 
-                    // Ativa só convite nunca aceito (joined_at vazio) de linha da equipe.
-                    // Linha com joined_at já foi ativa antes e foi desativada/desvinculada:
-                    // reativar aqui devolveria acesso de agência a quem perdeu (ex-cliente
-                    // do portal). Mesma regra do trigger team_members_guard_self_update.
-                    const isClientRow = (m: any) =>
-                        !!m.linked_client_id || m.user_type === 'client' ||
-                        ['client', 'cliente'].includes(String(m.role || '').toLowerCase()) ||
-                        (!!m.email && clientEmails.has(String(m.email).toLowerCase().trim()));
-                    const membersToSync = membersData.filter((m: any) =>
-                        m.user_id && ['invited', 'pending'].includes(m.status) && !m.joined_at && !isClientRow(m));
+                    // INLINE STATUS SYNC:
+                    // If a member has a user_id (meaning they verified/logged in via Supabase Auth)
+                    // but their status in team_members is still 'invited', sync it to 'active' immediately.
+                    const membersToSync = membersData.filter((m: any) => m.user_id && m.status !== 'active');
                     if (membersToSync.length > 0) {
                         console.log(`>>> [TeamConnections] Syncing ${membersToSync.length} member(s) to 'active' status...`);
                         for (const member of membersToSync) {
@@ -222,10 +227,9 @@ export default function TeamConnections({ embedded = false }: TeamConnectionsPro
                     }
 
                     // Map them back, applying the synced status locally for immediate UI update
-                    const syncedIds = new Set(membersToSync.map((m: any) => m.id));
                     const rawMembers = membersData.map((m: any) => ({
                         ...m,
-                        status: syncedIds.has(m.id) ? 'active' : m.status,
+                        status: (m.user_id && m.status !== 'active') ? 'active' : m.status,
                         member_roles: rolesData?.filter((r: any) => r.member_id === m.id) || [],
                         member_access_levels: levelsData?.filter((l: any) => l.member_id === m.id) || []
                     })).filter((m: any) => {
@@ -268,6 +272,18 @@ export default function TeamConnections({ embedded = false }: TeamConnectionsPro
 
                     console.log(">>> Final members (deduplicated):", finalMembers.length, "from raw:", rawMembers.length);
                     setMembers(finalMembers as TeamMember[]);
+                }
+
+                // Get FB connections (without encrypted token)
+                try {
+                    const { data: connectionsData } = await (supabase as any)
+                        .from('fb_connections')
+                        .select('id, workspace_id, profile_name, fb_user_id, is_patriarch, connected_at, expires_at')
+                        .eq('workspace_id', wsData.id);
+                    setConnections((connectionsData || []) as FBConnection[]);
+                } catch {
+                    // Table/columns may not exist yet — proceed without connections
+                    setConnections([]);
                 }
             }
         } catch (error) {
@@ -483,6 +499,63 @@ export default function TeamConnections({ embedded = false }: TeamConnectionsPro
             toast({ title: newValue ? "Notificações ativadas" : "Notificações desativadas" });
         } catch (error: any) {
             toast({ title: "Erro", description: error.message, variant: "destructive" });
+        }
+    };
+
+    const handleConnectMeta = async () => {
+        if (!workspace) return;
+
+        try {
+            const { data: { user } } = await supabase.auth.getUser();
+            if (!user) {
+                toast({ title: t('common.error', "Error"), description: t('common.auth_error', "User not authenticated."), variant: "destructive" });
+                return;
+            }
+
+            // Meta OAuth configuration
+            const FB_APP_ID = import.meta.env.VITE_FB_APP_ID || '860109229817662';
+            const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL || '';
+            const REDIRECT_URI = `${SUPABASE_URL}/functions/v1/fb-oauth-callback`;
+            const STATE = `${user.id}:${workspace.id}`; // user_id:workspace_id
+
+            // Scopes for ads management
+            const SCOPES = [
+                'ads_management',
+                'ads_read',
+                'business_management',
+                'pages_read_engagement',
+                'pages_show_list',
+                'catalog_management'
+            ].join(',');
+
+            const oauthUrl = `https://www.facebook.com/v24.0/dialog/oauth?client_id=${FB_APP_ID}&redirect_uri=${encodeURIComponent(REDIRECT_URI)}&state=${encodeURIComponent(STATE)}&scope=${encodeURIComponent(SCOPES)}`;
+
+            // Redirect to Meta OAuth
+            window.location.href = oauthUrl;
+
+        } catch (error: any) {
+            console.error('Error initiating OAuth:', error);
+            toast({ title: t('common.error', "Error"), description: error.message, variant: "destructive" });
+        }
+    };
+
+    const handleSetPatriarch = async (connectionId: string) => {
+        try {
+            // Remove patriarch from all, then set new one
+            await (supabase as any)
+                .from('fb_connections')
+                .update({ is_patriarch: false })
+                .eq('workspace_id', workspace?.id);
+
+            await (supabase as any)
+                .from('fb_connections')
+                .update({ is_patriarch: true })
+                .eq('id', connectionId);
+
+            toast({ title: t('team.patriarch_updated', "Primary profile updated") });
+            loadWorkspaceData();
+        } catch (error: any) {
+            toast({ title: t('common.error', "Error"), description: error.message, variant: "destructive" });
         }
     };
 

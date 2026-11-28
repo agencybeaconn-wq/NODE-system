@@ -1,42 +1,69 @@
-// Edge function: generate-insights
-// Gera insights em tempo real (risco, oportunidade, criativo, rastreio) das
-// campanhas ativas de uma conta. Exige login da agência; o token é o do perfil
-// dono da conta (_shared/meta.ts). fbConnectionId do body é ignorado.
-import { instrument } from '../_shared/logger.ts'
-import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
-import { z } from 'https://esm.sh/zod@3.25.76'
-import {
-  createAdminClient,
-  errorResponse,
-  getAccountToken,
-  graph,
-  handleCors,
-  jsonResponse,
-  metaZ,
-  parseBody,
-  requireAgency,
-} from '../_shared/meta.ts'
-
-const bodySchema = z.object({
-  adAccountId: metaZ.actId,
-  workspace_id: metaZ.uuid.nullish(),
-})
-
-Deno.serve(instrument('generate-insights', async (req: Request) => {
-  const pre = handleCors(req)
-  if (pre) return pre
-
+// @ts-ignore
+import { instrument } from "../_shared/logger.ts";
+import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
+// @ts-ignore
+import { createClient } from "https://esm.sh/@supabase/supabase-js@2.7.1";
+const corsHeaders = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type"
+};
+const META_API_VERSION = "v24.0";
+serve(instrument("generate-insights", async (req)=>{
+  if (req.method === "OPTIONS") {
+    return new Response("ok", {
+      headers: corsHeaders
+    });
+  }
   try {
-    const admin = createAdminClient()
-    const body = await parseBody(req, bodySchema)
-    const ctx = await requireAgency(req, admin, { workspaceId: body.workspace_id })
-    const adAccountId = body.adAccountId
-    const { token: accessToken } = await getAccountToken(admin, ctx.workspaceId, adAccountId)
-    // Metas da conta (account_settings fica no schema 'ads', fora do escopo).
-    const supabase = createClient(Deno.env.get('SUPABASE_URL') ?? '', Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '', {
-      db: { schema: 'ads' },
-      auth: { persistSession: false },
-    })
+    // @ts-ignore
+    const supabaseUrl = Deno.env.get("SUPABASE_URL") ?? "";
+    // @ts-ignore
+    const supabaseServiceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
+    // @ts-ignore
+    const encryptionKey = Deno.env.get("FB_TOKEN_ENCRYPTION_KEY") || "default-key-change-me";
+    const supabase = createClient(supabaseUrl, supabaseServiceKey, {
+      db: {
+        schema: 'ads'
+      }
+    });
+    const authHeader = req.headers.get("Authorization");
+    if (!authHeader) throw new Error("Missing Authorization header");
+    const { data: { user }, error: authError } = await supabase.auth.getUser(authHeader.replace("Bearer ", ""));
+    if (authError || !user) throw new Error("Unauthorized");
+    const body = await req.json();
+    const { adAccountId, fbConnectionId } = body;
+    if (!adAccountId) throw new Error("adAccountId is required");
+    console.log(`📊 [generate-insights] Generating real-time insights for: ${adAccountId}`);
+    // Get workspace
+    const { data: workspace } = await supabase.from("workspaces").select("id").eq("owner_id", user.id).single();
+    let workspaceId = workspace?.id;
+    if (!workspaceId) {
+      const { data: membership } = await supabase.from("team_members").select("workspace_id").eq("user_id", user.id).eq("status", "active").single();
+      workspaceId = membership?.workspace_id;
+    }
+    if (!workspaceId) throw new Error("Workspace not found");
+    // Get fb_connection - use fbConnectionId if provided, otherwise fallback
+    let fbConnection;
+    if (fbConnectionId) {
+      const { data } = await supabase.from("fb_connections").select("id, access_token_encrypted").eq("id", fbConnectionId).single();
+      fbConnection = data;
+    } else {
+      // Fallback to is_patriarch for backwards compatibility
+      const { data } = await supabase.from("fb_connections").select("id, access_token_encrypted").eq("workspace_id", workspaceId).eq("is_patriarch", true).single();
+      fbConnection = data;
+    }
+    if (!fbConnection?.access_token_encrypted) {
+      throw new Error("No Facebook connection found");
+    }
+    // Decrypt token
+    const { data: decryptedToken, error: decryptError } = await supabase.rpc("decrypt_fb_token", {
+      encrypted_token: fbConnection.access_token_encrypted,
+      encryption_key: encryptionKey
+    });
+    if (decryptError || !decryptedToken) {
+      throw new Error("Failed to decrypt token");
+    }
+    const accessToken = decryptedToken;
     // Get account settings for thresholds
     const { data: settings } = await supabase.from("account_settings").select("*").eq("ad_account_id", adAccountId).maybeSingle();
     // Default Defaults
@@ -53,7 +80,7 @@ Deno.serve(instrument('generate-insights', async (req: Request) => {
     let riskCPM = settings?.risk_cpm || 50.0;
     // Parse Primary KPIs if available (New Schema)
     if (settings?.primary_kpis && Array.isArray(settings.primary_kpis) && settings.primary_kpis.length > 0) {
-      settings.primary_kpis.forEach((kpi: any)=>{
+      settings.primary_kpis.forEach((kpi)=>{
         if (kpi.metric === 'ROAS') {
           targetROAS = parseFloat(kpi.target) || targetROAS;
           riskROAS = parseFloat(kpi.risk) || riskROAS;
@@ -79,17 +106,25 @@ Deno.serve(instrument('generate-insights', async (req: Request) => {
       }
     }
     console.log(`⚙️ [generate-insights] Thresholds: ROAS (Target: ${targetROAS}, Risk: ${riskROAS}), CPA (Target: ${targetCPA}, Risk: ${riskCPA}), CTR Risk: ${riskCTR}`);
+    // Date ranges
+    const today = new Date();
+    const yesterday = new Date(today);
+    yesterday.setDate(yesterday.getDate() - 1);
+    const sevenDaysAgo = new Date(today);
+    sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
+    const formatDate = (d)=>d.toISOString().split('T')[0];
     // Fetch campaigns with insights from Meta API
     const accountId = adAccountId.replace('act_', '');
     const insightsFields = 'campaign_id,campaign_name,spend,impressions,clicks,actions,action_values,ctr,cpc,cpm,reach,frequency';
     // Get last 7 days data
+    const campaignsUrl = `https://graph.facebook.com/${META_API_VERSION}/act_${accountId}/insights?` + `fields=${insightsFields}` + `&level=campaign` + `&date_preset=last_7d` + `&filtering=[{"field":"campaign.effective_status","operator":"IN","value":["ACTIVE"]}]` + `&access_token=${accessToken}`;
     console.log(`🌐 [generate-insights] Fetching campaign insights...`);
-    const data = await graph<{ data?: any[] }>(accessToken, `act_${accountId}/insights`, {
-      fields: insightsFields,
-      level: 'campaign',
-      date_preset: 'last_7d',
-      filtering: JSON.stringify([{ field: 'campaign.effective_status', operator: 'IN', value: ['ACTIVE'] }]),
-    });
+    const response = await fetch(campaignsUrl);
+    const data = await response.json();
+    if (data.error) {
+      console.error("❌ [generate-insights] Meta API Error:", data.error);
+      throw new Error(data.error.message);
+    }
     const campaignInsights = data.data || [];
     console.log(`📊 [generate-insights] Got ${campaignInsights.length} campaigns with data`);
     const insights = [];
@@ -108,7 +143,7 @@ Deno.serve(instrument('generate-insights', async (req: Request) => {
       let leads = 0;
       let purchaseValue = 0;
       if (campaign.actions) {
-        campaign.actions.forEach((action: any)=>{
+        campaign.actions.forEach((action)=>{
           if (action.action_type === 'purchase' || action.action_type === 'omni_purchase' || action.action_type === 'onsite_conversion.purchase') {
             conversions += parseInt(action.value || 0);
           }
@@ -118,7 +153,7 @@ Deno.serve(instrument('generate-insights', async (req: Request) => {
         });
       }
       if (campaign.action_values) {
-        campaign.action_values.forEach((value: any)=>{
+        campaign.action_values.forEach((value)=>{
           if (value.action_type === 'purchase' || value.action_type === 'omni_purchase' || value.action_type === 'onsite_conversion.purchase') {
             purchaseValue += parseFloat(value.value || 0);
           }
@@ -315,12 +350,10 @@ Deno.serve(instrument('generate-insights', async (req: Request) => {
     // 9. TRACKING: Detect Ads Without UTM
     // ====================================
     console.log(`🔍 [generate-insights] Checking for ads without UTM...`);
+    const adsUrl = `https://graph.facebook.com/${META_API_VERSION}/act_${accountId}/ads?` + `fields=id,name,status,campaign_id,campaign{name},adset_id,adset{name},url_tags,creative{url_tags}` + `&filtering=[{"field":"effective_status","operator":"IN","value":["ACTIVE"]}]` + `&limit=100` + `&access_token=${accessToken}`;
     try {
-      const adsData = await graph<{ data?: any[] }>(accessToken, `act_${accountId}/ads`, {
-        fields: 'id,name,status,campaign_id,campaign{name},adset_id,adset{name},url_tags,creative{url_tags}',
-        filtering: JSON.stringify([{ field: 'effective_status', operator: 'IN', value: ['ACTIVE'] }]),
-        limit: 100,
-      });
+      const adsResponse = await fetch(adsUrl);
+      const adsData = await adsResponse.json();
       if (adsData.data && Array.isArray(adsData.data)) {
         let adsWithoutUTM = 0;
         for (const ad of adsData.data){
@@ -356,7 +389,7 @@ Deno.serve(instrument('generate-insights', async (req: Request) => {
     // Don't fail the whole request, just skip UTM detection
     }
     // Sort by severity
-    const severityOrder: Record<string, number> = {
+    const severityOrder = {
       CRITICAL: 4,
       HIGH: 3,
       MEDIUM: 2,
@@ -364,7 +397,7 @@ Deno.serve(instrument('generate-insights', async (req: Request) => {
     };
     insights.sort((a, b)=>severityOrder[b.severity] - severityOrder[a.severity]);
     console.log(`✅ [generate-insights] Generated ${insights.length} insights`);
-    return jsonResponse({
+    return new Response(JSON.stringify({
       success: true,
       insights,
       campaigns_analyzed: campaignInsights.length,
@@ -375,8 +408,22 @@ Deno.serve(instrument('generate-insights', async (req: Request) => {
         creatives: insights.filter((i)=>i.type === 'CREATIVE').length,
         tracking: insights.filter((i)=>i.type === 'TRACKING').length
       }
+    }), {
+      headers: {
+        ...corsHeaders,
+        "Content-Type": "application/json"
+      }
     });
-  } catch (err) {
-    return errorResponse(err, 'generate-insights')
+  } catch (error) {
+    console.error("❌ [generate-insights] Error:", error);
+    return new Response(JSON.stringify({
+      error: error.message
+    }), {
+      status: 400,
+      headers: {
+        ...corsHeaders,
+        "Content-Type": "application/json"
+      }
+    });
   }
-}))
+}));

@@ -283,6 +283,57 @@ const Overview = ({ isPortalView = false }: OverviewProps) => {
     };
   }, [metrics, cartPandaSummary, profitSettings]);
 
+  // ======= PERSIST CLIENT METRICS TO client_daily_metrics =======
+  // When the Overview page successfully loads data for a client,
+  // save it to the database so the Smart Data dashboard can read it.
+  useEffect(() => {
+    if (!selectedClientId) return;
+    // Only persist if we have real data (at least some revenue or spend)
+    const cpRevenue = cartPandaSummary?.totalRevenue || 0;
+    const totalSpend = metrics.spend || 0;
+    if (cpRevenue === 0 && totalSpend === 0) return;
+    // Don't persist while still loading
+    if (isCartPandaLoading || isClientMetricsLoading) return;
+
+    const today = new Date().toISOString().split('T')[0];
+    const cpOrders = cartPandaSummary?.totalOrders || 0;
+    const cpAvgOrderValue = cartPandaSummary?.averageOrderValue || 0;
+
+    const payload = {
+      client_id: selectedClientId,
+      date: today,
+      // Meta Ads data
+      spend: totalSpend,
+      impressions: metrics.impressions || 0,
+      clicks: metrics.clicks || 0,
+      reach: (metrics as any).reach || 0,
+      conversions: metrics.conversions || 0,
+      conversion_value: metrics.revenue || 0,
+      // Funnel data from Meta pixel
+      add_to_cart: (metrics as any).addToCart || 0,
+      checkouts_initiated: (metrics as any).initiateCheckout || 0,
+      revenue: cpRevenue > 0 ? cpRevenue : (metrics.revenue || 0),
+      // CartPanda data
+      cartpanda_revenue: cpRevenue,
+      cartpanda_orders: cpOrders,
+      avg_order_value: cpAvgOrderValue,
+      orders: cpOrders,
+    };
+
+    console.log('[Overview] Persisting client metrics to client_daily_metrics:', payload);
+
+    (supabase as any)
+      .from('client_daily_metrics')
+      .upsert(payload, { onConflict: 'client_id,date' })
+      .then(({ error }: any) => {
+        if (error) {
+          console.warn('[Overview] Failed to persist metrics:', error);
+        } else {
+          console.log('[Overview] ✅ Metrics persisted for', selectedClientId);
+        }
+      });
+  }, [selectedClientId, cartPandaSummary, metrics, isCartPandaLoading, isClientMetricsLoading]);
+
   // Format large numbers
   const formatValue = (value: number, key: string) => {
     const locale = i18n.language.startsWith('pt') ? 'pt-BR' : 'en-US';

@@ -1,128 +1,290 @@
-// Edge function: manage-custom-audiences
-// Lista, cria (site / semelhante) e apaga públicos da Meta de uma conta.
-// Exige login da agência (criar/apagar bloqueia perfil restrito); o token é o
-// do perfil dono da conta (_shared/meta.ts), nunca vem do body.
-import { instrument } from '../_shared/logger.ts'
-import { z } from 'https://esm.sh/zod@3.25.76'
-import {
-  createAdminClient,
-  errorResponse,
-  getAccountToken,
-  graph,
-  handleCors,
-  HttpError,
-  jsonResponse,
-  metaZ,
-  parseBody,
-  requireAgency,
-} from '../_shared/meta.ts'
-
-const base = { accountId: metaZ.actId, workspace_id: metaZ.uuid.nullish() }
-
-const bodySchema = z.discriminatedUnion('action', [
-  z.object({ action: z.literal('LIST'), ...base }),
-  z.object({
-    action: z.literal('CREATE_WEBSITE'),
-    ...base,
-    name: z.string().trim().min(1, 'name é obrigatório.').max(200),
-    pixelId: metaZ.objectId,
-    retentionDays: z.coerce.number().int().min(1).max(180).default(30),
-    eventType: z.string().max(100).default('PageView'),
-    urlContains: z.string().max(500).nullish(),
-  }),
-  z.object({
-    action: z.literal('CREATE_LOOKALIKE'),
-    ...base,
-    name: z.string().trim().min(1, 'name é obrigatório.').max(200),
-    originAudienceId: metaZ.objectId,
-    ratio: z.coerce.number().min(0.01).max(0.2).default(0.01),
-    country: z.string().regex(/^[A-Z]{2}$/, 'country com 2 letras (ex.: BR).').default('BR'),
-  }),
-  z.object({ action: z.literal('DELETE'), ...base, audienceId: metaZ.objectId }),
-])
-
-interface Audience {
-  id: string
-  time_created?: string | number
-  [k: string]: unknown
-}
-
-Deno.serve(instrument('manage-custom-audiences', async (req: Request) => {
-  const pre = handleCors(req)
-  if (pre) return pre
-
+// @ts-ignore - Deno import
+import { instrument } from "../_shared/logger.ts";
+import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
+const corsHeaders = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type"
+};
+serve(instrument("manage-custom-audiences", async (req)=>{
+  // Handle CORS preflight
+  if (req.method === "OPTIONS") {
+    return new Response(null, {
+      headers: corsHeaders
+    });
+  }
   try {
-    const admin = createAdminClient()
-    const body = await parseBody(req, bodySchema)
-    const ctx = await requireAgency(req, admin, { write: body.action !== 'LIST', workspaceId: body.workspace_id })
-    const { token } = await getAccountToken(admin, ctx.workspaceId, body.accountId)
-    const act = body.accountId
-
-    if (body.action === 'LIST') {
-      // Uma lista que falha não esconde a outra (como antes).
-      const safe = async (path: string, fields: string) => {
-        try {
-          return (await graph<{ data?: Audience[] }>(token, path, { fields, limit: 200 })).data ?? []
-        } catch (err) {
-          console.error(`[manage-custom-audiences] LIST ${path} falhou:`, err instanceof Error ? err.message : String(err))
-          return []
+    const params = await req.json();
+    const { action, accountId, accessToken } = params;
+    if (!accountId || !accessToken) {
+      return new Response(JSON.stringify({
+        error: "Missing accountId or accessToken"
+      }), {
+        status: 400,
+        headers: {
+          ...corsHeaders,
+          "Content-Type": "application/json"
         }
-      }
-      const [custom, saved] = await Promise.all([
-        safe(`${act}/customaudiences`, 'id,name,subtype,description,time_created,rule,lookalike_spec,pixel_id,retention_days,approximate_count'),
-        safe(`${act}/saved_audiences`, 'id,name,approximate_count,time_created,targeting'),
-      ])
-      const audiences = [
-        ...custom.map((a) => ({ ...a, type: 'CUSTOM', origin: 'META' })),
-        ...saved.map((a) => ({ ...a, type: 'SAVED', subtype: 'SAVED', origin: 'META' })),
-      ].sort((a, b) => new Date(b.time_created || 0).getTime() - new Date(a.time_created || 0).getTime())
-      return jsonResponse({ success: true, audiences })
+      });
     }
-
-    if (body.action === 'CREATE_WEBSITE') {
-      const filters: Record<string, string>[] = []
-      if (body.eventType && body.eventType !== 'all') filters.push({ field: 'event', operator: 'eq', value: body.eventType })
-      if (body.urlContains) filters.push({ field: 'url', operator: 'i_contains', value: body.urlContains })
+    const apiAccountId = accountId.startsWith('act_') ? accountId : `act_${accountId}`;
+    // LIST - Get all audiences (Custom, Lookalike, Saved)
+    if (action === 'LIST') {
+      // Fetch Custom Audiences (includes Lookalike) and Saved Audiences in parallel
+      const [customRes, savedRes] = await Promise.all([
+        fetch(`https://graph.facebook.com/v24.0/${apiAccountId}/customaudiences?fields=id,name,subtype,description,time_created,rule,lookalike_spec,pixel_id,retention_days,approximate_count&limit=200&access_token=${accessToken}`),
+        fetch(`https://graph.facebook.com/v24.0/${apiAccountId}/saved_audiences?fields=id,name,approximate_count,time_created,targeting&limit=200&access_token=${accessToken}`)
+      ]);
+      const customData = await customRes.json();
+      const savedData = await savedRes.json();
+      if (customData.error) {
+        console.error('❌ [manage-custom-audiences] LIST Custom error:', customData.error);
+      }
+      if (savedData.error) {
+        console.error('❌ [manage-custom-audiences] LIST Saved error:', savedData.error);
+      }
+      const customAudiences = (customData.data || []).map((a)=>({
+          ...a,
+          type: 'CUSTOM',
+          origin: 'META'
+        }));
+      const savedMetaAudiences = (savedData.data || []).map((a)=>({
+          ...a,
+          type: 'SAVED',
+          subtype: 'SAVED',
+          origin: 'META'
+        }));
+      // Sort by creation time (newest first)
+      const allAudiences = [
+        ...customAudiences,
+        ...savedMetaAudiences
+      ].sort((a, b)=>{
+        return new Date(b.time_created || 0).getTime() - new Date(a.time_created || 0).getTime();
+      });
+      return new Response(JSON.stringify({
+        success: true,
+        audiences: allAudiences
+      }), {
+        headers: {
+          ...corsHeaders,
+          "Content-Type": "application/json"
+        }
+      });
+    }
+    // CREATE_WEBSITE - Create website custom audience
+    if (action === 'CREATE_WEBSITE') {
+      const { name, pixelId, retentionDays = 30, eventType = 'PageView', urlContains } = params;
+      if (!name || !pixelId) {
+        return new Response(JSON.stringify({
+          error: "Missing name or pixelId for CREATE_WEBSITE"
+        }), {
+          status: 400,
+          headers: {
+            ...corsHeaders,
+            "Content-Type": "application/json"
+          }
+        });
+      }
+      // Build rule based on event type and optional URL filter
+      const filters = [];
+      // Event filter
+      if (eventType && eventType !== 'all') {
+        filters.push({
+          field: "event",
+          operator: "eq",
+          value: eventType
+        });
+      }
+      // URL filter (optional)
+      if (urlContains) {
+        filters.push({
+          field: "url",
+          operator: "i_contains",
+          value: urlContains
+        });
+      }
       const rule = {
         inclusions: {
-          operator: 'or',
-          rules: [{
-            event_sources: [{ id: body.pixelId, type: 'pixel' }],
-            retention_seconds: body.retentionDays * 24 * 60 * 60,
-            ...(filters.length > 0 ? { filter: { operator: 'and', filters } } : {}),
-          }],
-        },
+          operator: "or",
+          rules: [
+            {
+              event_sources: [
+                {
+                  id: pixelId,
+                  type: "pixel"
+                }
+              ],
+              retention_seconds: retentionDays * 24 * 60 * 60,
+              filter: filters.length > 0 ? {
+                operator: "and",
+                filters: filters
+              } : undefined
+            }
+          ]
+        }
+      };
+      console.log('📣 [manage-custom-audiences] Creating website audience:', {
+        name,
+        pixelId,
+        rule
+      });
+      // Note: For website audiences, we DON'T send 'subtype' - the API infers it from the rule
+      const formData = new FormData();
+      formData.append('name', name);
+      formData.append('rule', JSON.stringify(rule));
+      formData.append('prefill', '1');
+      formData.append('access_token', accessToken);
+      const response = await fetch(`https://graph.facebook.com/v24.0/${apiAccountId}/customaudiences`, {
+        method: 'POST',
+        body: formData
+      });
+      const data = await response.json();
+      if (data.error) {
+        console.error('❌ [manage-custom-audiences] CREATE_WEBSITE error:', data.error);
+        return new Response(JSON.stringify({
+          error: data.error.message
+        }), {
+          status: 400,
+          headers: {
+            ...corsHeaders,
+            "Content-Type": "application/json"
+          }
+        });
       }
-      // Público de site: sem subtype, a Meta deduz pela regra.
-      const data = await graph<{ id: string }>(token, `${act}/customaudiences`, undefined, {
+      console.log('✅ [manage-custom-audiences] Created audience:', data);
+      return new Response(JSON.stringify({
+        success: true,
+        audience: {
+          id: data.id,
+          name
+        }
+      }), {
+        headers: {
+          ...corsHeaders,
+          "Content-Type": "application/json"
+        }
+      });
+    }
+    // CREATE_LOOKALIKE - Create lookalike audience
+    if (action === 'CREATE_LOOKALIKE') {
+      const { name, originAudienceId, ratio = 0.01, country = 'BR' } = params;
+      if (!name || !originAudienceId) {
+        return new Response(JSON.stringify({
+          error: "Missing name or originAudienceId for CREATE_LOOKALIKE"
+        }), {
+          status: 400,
+          headers: {
+            ...corsHeaders,
+            "Content-Type": "application/json"
+          }
+        });
+      }
+      // lookalike_spec MUST include location_spec or country
+      const lookalikeSpec = {
+        type: "custom_ratio",
+        ratio: ratio,
+        country: country // Required: country code for the lookalike
+      };
+      console.log('📣 [manage-custom-audiences] Creating lookalike audience:', {
+        name,
+        originAudienceId,
+        lookalikeSpec
+      });
+      const formData = new FormData();
+      formData.append('name', name);
+      formData.append('subtype', 'LOOKALIKE');
+      formData.append('origin_audience_id', originAudienceId);
+      formData.append('lookalike_spec', JSON.stringify(lookalikeSpec));
+      formData.append('access_token', accessToken);
+      const response = await fetch(`https://graph.facebook.com/v24.0/${apiAccountId}/customaudiences`, {
         method: 'POST',
-        body: { name: body.name, rule, prefill: 1 },
-      })
-      return jsonResponse({ success: true, audience: { id: data.id, name: body.name } })
+        body: formData
+      });
+      const data = await response.json();
+      if (data.error) {
+        console.error('❌ [manage-custom-audiences] CREATE_LOOKALIKE error:', data.error);
+        return new Response(JSON.stringify({
+          error: data.error.message
+        }), {
+          status: 400,
+          headers: {
+            ...corsHeaders,
+            "Content-Type": "application/json"
+          }
+        });
+      }
+      console.log('✅ [manage-custom-audiences] Created lookalike:', data);
+      return new Response(JSON.stringify({
+        success: true,
+        audience: {
+          id: data.id,
+          name
+        }
+      }), {
+        headers: {
+          ...corsHeaders,
+          "Content-Type": "application/json"
+        }
+      });
     }
-
-    if (body.action === 'CREATE_LOOKALIKE') {
-      const data = await graph<{ id: string }>(token, `${act}/customaudiences`, undefined, {
-        method: 'POST',
-        body: {
-          name: body.name,
-          subtype: 'LOOKALIKE',
-          origin_audience_id: body.originAudienceId,
-          // lookalike_spec exige o país.
-          lookalike_spec: { type: 'custom_ratio', ratio: body.ratio, country: body.country },
-        },
-      })
-      return jsonResponse({ success: true, audience: { id: data.id, name: body.name } })
+    // DELETE - Delete audience
+    if (action === 'DELETE') {
+      const { audienceId } = params;
+      if (!audienceId) {
+        return new Response(JSON.stringify({
+          error: "Missing audienceId for DELETE"
+        }), {
+          status: 400,
+          headers: {
+            ...corsHeaders,
+            "Content-Type": "application/json"
+          }
+        });
+      }
+      const response = await fetch(`https://graph.facebook.com/v24.0/${audienceId}?access_token=${accessToken}`, {
+        method: 'DELETE'
+      });
+      const data = await response.json();
+      if (data.error) {
+        console.error('❌ [manage-custom-audiences] DELETE error:', data.error);
+        return new Response(JSON.stringify({
+          error: data.error.message
+        }), {
+          status: 400,
+          headers: {
+            ...corsHeaders,
+            "Content-Type": "application/json"
+          }
+        });
+      }
+      return new Response(JSON.stringify({
+        success: true
+      }), {
+        headers: {
+          ...corsHeaders,
+          "Content-Type": "application/json"
+        }
+      });
     }
-
-    // DELETE: o público tem que ser da conta informada.
-    const owner = await graph<{ account_id?: string }>(token, body.audienceId, { fields: 'account_id' })
-    if (owner.account_id && `act_${owner.account_id}` !== act) {
-      throw new HttpError(403, 'Este público não pertence à conta informada.')
-    }
-    await graph(token, body.audienceId, undefined, { method: 'DELETE' })
-    return jsonResponse({ success: true })
-  } catch (err) {
-    return errorResponse(err, 'manage-custom-audiences')
+    return new Response(JSON.stringify({
+      error: `Unknown action: ${action}`
+    }), {
+      status: 400,
+      headers: {
+        ...corsHeaders,
+        "Content-Type": "application/json"
+      }
+    });
+  } catch (error) {
+    const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+    console.error('❌ [manage-custom-audiences] Error:', error);
+    return new Response(JSON.stringify({
+      error: errorMessage
+    }), {
+      status: 500,
+      headers: {
+        ...corsHeaders,
+        "Content-Type": "application/json"
+      }
+    });
   }
-}))
+}));

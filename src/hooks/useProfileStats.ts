@@ -15,13 +15,13 @@ export function useProfileStats() {
             const { data: { user } } = await supabase.auth.getUser();
             if (!user) throw new Error('Not authenticated');
 
-            // Contas Meta do workspace (o RLS de ad_accounts libera só a agência do
-            // workspace). A tabela de tokens do modelo antigo não existe no banco.
-            const { data: adAccounts } = await supabase
-                .from('ad_accounts')
-                .select('account_id');
+            // Get user's ad accounts through meta_tokens
+            const { data: metaTokens } = await supabase
+                .from('meta_tokens')
+                .select('account_id')
+                .eq('user_id', user.id);
 
-            if (!adAccounts || adAccounts.length === 0) {
+            if (!metaTokens || metaTokens.length === 0) {
                 return {
                     totalVolume: 0,
                     bestRoas: 0,
@@ -30,7 +30,7 @@ export function useProfileStats() {
                 };
             }
 
-            const accountIds = adAccounts.map(a => a.account_id).filter(Boolean);
+            const accountIds = metaTokens.map(t => t.account_id).filter(Boolean);
 
             // Get campaigns for these accounts
             const { data: campaigns } = await supabase

@@ -197,10 +197,7 @@ export function useDashboardData(options: UseDashboardDataOptions = {}) {
     );
 
     // ─── Hooks de métricas ──────────────────────────────────────
-    const {
-        metrics: clientMetrics, dailyBreakdown, accounts: metaAccounts, warning: metaAccountsWarning,
-        isLoading: isClientMetricsLoading, refetch: refetchClientMetrics,
-    } =
+    const { metrics: clientMetrics, dailyBreakdown, isLoading: isClientMetricsLoading, refetch: refetchClientMetrics } =
         useClientMetrics({
             clientId: selectedClientId || null,
             datePreset: datePresetMap[dateFilter] || "last_7d",
@@ -553,9 +550,6 @@ export function useDashboardData(options: UseDashboardDataOptions = {}) {
         data: finalMetrics,
         chartsData,
         dailyBreakdown,
-        /** Contas Meta da loja, uma a uma (BRL), para o painel por conta + total. */
-        metaAccounts,
-        metaAccountsWarning,
         shopify,
         cartPandaSummary,
         orders,

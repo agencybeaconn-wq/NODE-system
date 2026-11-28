@@ -10,7 +10,6 @@ import { Input } from "@/components/ui/input";
 import { ProductSelectorModal } from "@/components/clients/ProductSelector";
 import { InlineEditableValue, EditableAvatar } from "@/components/clients/InlineEditing";
 import { ConnectionsHub } from "@/components/lever-os/ConnectionsHub";
-import { ClientMetaAccounts } from "@/components/lever-os/ClientMetaAccounts";
 import { ImageIcon, Tag, Archive, Trash2, MoreVertical, Loader2, Pencil, Check, X, MessageCircle } from "lucide-react";
 import {
     PieChart,
@@ -432,11 +431,14 @@ export function ClientSettingsView({ client, clientId, onClientUpdate }: ClientS
         if (!confirm(`Deseja remover o vínculo de ${responsibleEmail}? O usuário perderá acesso ao portal.`)) return;
 
         try {
-            // Apaga a linha do portal. Converter para user_type 'agency' (como era antes)
-            // transformava o ex-cliente em operador da agência, que se ativava sozinho.
             const { error } = await (supabase as any)
                 .from('team_members')
-                .delete()
+                .update({
+                    linked_client_id: null,
+                    user_type: 'agency',
+                    role: 'operator',
+                    status: 'invited'
+                })
                 .eq('email', responsibleEmail)
                 .eq('linked_client_id', clientId);
 
@@ -969,13 +971,9 @@ export function ClientSettingsView({ client, clientId, onClientUpdate }: ClientS
 
                 {/* Comunicacao/WhatsApp removido a pedido */}
 
-                {/* Integrações da loja: Shopify e as contas de anúncio da Meta (de qualquer BM).
-                    Os perfis do Facebook em si são conectados em /connections. */}
-                <div className="space-y-8">
+                {/* Conexao Shopify — unica integracao que vive na pagina do cliente */}
+                <div className="space-y-2">
                     <ConnectionsHub onlyShopify />
-                    <div className="max-w-3xl">
-                        <ClientMetaAccounts clientId={clientId} />
-                    </div>
                 </div>
             </div>
 

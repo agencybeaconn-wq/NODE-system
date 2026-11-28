@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect, useMemo, useCallback, useRef, ReactNode } from 'react';
+import React, { createContext, useContext, useState, useEffect, useMemo, useCallback, ReactNode } from 'react';
 import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from './AuthContext';
 
@@ -45,8 +45,6 @@ interface DashboardContextType {
     // =========================================================================
     selectedClientId: string | null;
     selectedAccountId: string | null;
-    /** Contas Meta (act_<n>) da loja selecionada; vazio fora do modo loja. */
-    selectedStoreAccounts: string[];
     selectedProfileId: string | null;
     viewMode: ViewMode;
 
@@ -88,24 +86,16 @@ interface DashboardContextType {
     // =========================================================================
     // UI STATE
     // =========================================================================
+    isAccountWizardOpen: boolean;
+    setIsAccountWizardOpen: (open: boolean) => void;
+    profilePhotoMap: Record<string, string>;
+    cacheProfilePhoto: (userId: string, photoUrl: string) => void;
     workspaceId: string | null;
     workspaces: any[];
     setWorkspaceId: (id: string) => void;
 }
 
 const DashboardContext = createContext<DashboardContextType | undefined>(undefined);
-
-// Conta Meta selecionada só vale no formato 'act_<n>' (o único que as edges aceitam).
-// Valor antigo salvo no navegador (ex.: uuid de ad_accounts.id, gravado pelo fluxo
-// LADS removido) é descartado para não gerar 400 em todas as telas que usam a conta.
-const ACT_ID_RE = /^act_\d+$/;
-
-const readSavedAccountId = (): string | null => {
-    const saved = localStorage.getItem('dashboard_selectedAccountId');
-    if (saved && ACT_ID_RE.test(saved)) return saved;
-    if (saved) localStorage.removeItem('dashboard_selectedAccountId');
-    return null;
-};
 
 // Generate a color based on client name
 const generateColor = (name: string): string => {
@@ -123,7 +113,9 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
     const [selectedClientId, setSelectedClientId] = useState<string | null>(
         () => localStorage.getItem('dashboard_selectedClientId') || localStorage.getItem('lever_selected_client_id')
     );
-    const [selectedAccountId, setSelectedAccountId] = useState<string | null>(readSavedAccountId);
+    const [selectedAccountId, setSelectedAccountId] = useState<string | null>(
+        () => localStorage.getItem('dashboard_selectedAccountId')
+    );
     const [selectedProfileId, setSelectedProfileIdState] = useState<string | null>(null);
     const [viewMode, setViewMode] = useState<ViewMode>(
         () => (localStorage.getItem('dashboard_viewMode') as ViewMode) || 'all'
@@ -141,6 +133,8 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
     const [profiles, setProfiles] = useState<any[]>([]);
     const [workspaceId, setWorkspaceIdState] = useState<string | null>(null);
     const [workspaces, setWorkspaces] = useState<any[]>([]);
+    const [isAccountWizardOpen, setIsAccountWizardOpen] = useState(false);
+    const [profilePhotoMap, setProfilePhotoMap] = useState<Record<string, string>>({});
 
     // =========================================================================
     // 2. BASIC CALLBACKS (Setters)
@@ -154,9 +148,9 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
         setDateRangeState(range);
     }, []);
 
-    // Workspace atual lido dentro de callbacks estáveis (refreshClients não muda de identidade).
-    const workspaceIdRef = useRef<string | null>(null);
-    workspaceIdRef.current = workspaceId;
+    const cacheProfilePhoto = useCallback((userId: string, photoUrl: string) => {
+        setProfilePhotoMap(prev => ({ ...prev, [userId]: photoUrl }));
+    }, []);
 
     const setSelectedProfileId = useCallback((profileId: string | null) => {
         setSelectedProfileIdState(profileId);
@@ -211,20 +205,10 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
                 whatsapp_group_jid, whatsapp_group_name
             `;
 
-            // Agência só vê as lojas do workspace atual; sem workspace resolvido, espera
-            // (o efeito de workspaceId chama de novo). Cliente do portal vê só a própria loja.
-            const wsId = workspaceIdRef.current;
-            if (!isClientUser && !wsId) {
-                setClients([]);
-                return;
-            }
-
             let query = (supabase as any).from('agency_clients').select(selectFields).eq('is_archived', false);
 
             if (isClientUser && linkedClientId) {
                 query = query.eq('id', linkedClientId);
-            } else if (!isClientUser) {
-                query = query.eq('workspace_id', wsId);
             }
 
             let { data, error } = await query.order('name', { ascending: true });
@@ -236,7 +220,6 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
                 `;
                 let fallbackQuery = (supabase as any).from('agency_clients').select(minimalFields).eq('is_archived', false);
                 if (isClientUser && linkedClientId) fallbackQuery = fallbackQuery.eq('id', linkedClientId);
-                else if (!isClientUser) fallbackQuery = fallbackQuery.eq('workspace_id', wsId);
                 const result = await fallbackQuery.order('name');
                 data = result.data;
                 error = result.error;
@@ -249,18 +232,33 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
             const hasLever = allClients.some((c: any) => c.name === 'Beacon');
             if (!hasLever && !isClientUser) {
                 try {
-                    // wsId é o workspace atual (garantido acima para a agência)
+                    // Get workspace_id from existing clients or query directly
+                    let wsId = allClients[0]?.workspace_id;
+                    if (!wsId) {
+                        const { data: ws } = await (supabase as any)
+                            .from('workspaces').select('id').eq('owner_id', user.id).maybeSingle();
+                        wsId = ws?.id;
+                        if (!wsId) {
+                            const { data: member } = await (supabase as any)
+                                .from('team_members').select('workspace_id').eq('user_id', user.id).maybeSingle();
+                            wsId = member?.workspace_id;
+                        }
+                    }
                     console.log('[DashboardContext] Creating Lever client with wsId:', wsId);
-                    const { data: newLever, error: leverErr } = await (supabase as any)
-                        .from('agency_clients')
-                        .insert({ name: 'Beacon', is_archived: false, workspace_id: wsId })
-                        .select('*')
-                        .single();
-                    if (leverErr) {
-                        console.error('[DashboardContext] Lever insert error:', JSON.stringify(leverErr));
-                    } else if (newLever) {
-                        allClients = [...allClients, newLever];
-                        console.log('[DashboardContext] Created Lever client:', newLever.id);
+                    if (wsId) {
+                        const { data: newLever, error: leverErr } = await (supabase as any)
+                            .from('agency_clients')
+                            .insert({ name: 'Beacon', is_archived: false, workspace_id: wsId })
+                            .select('*')
+                            .single();
+                        if (leverErr) {
+                            console.error('[DashboardContext] Lever insert error:', JSON.stringify(leverErr));
+                        } else if (newLever) {
+                            allClients = [...allClients, newLever];
+                            console.log('[DashboardContext] Created Lever client:', newLever.id);
+                        }
+                    } else {
+                        console.error('[DashboardContext] No workspace_id found for Lever creation');
                     }
                 } catch (e) {
                     console.error('[DashboardContext] Failed to create Lever client:', e);
@@ -333,7 +331,7 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
             setWorkspaces(allWorkspaces);
 
             // 3. Determine active workspaceId
-            let activeWsId = workspaceIdRef.current;
+            let activeWsId = workspaceId;
 
             // ALWAYS validate current workspaceId against fresh accessible list
             const isCurrentValid = activeWsId && allWorkspaces.some(w => w.id === activeWsId);
@@ -403,7 +401,6 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
             }
 
             console.log('[DashboardContext] Setting active workspaceId:', activeWsId);
-            workspaceIdRef.current = activeWsId;
             setWorkspaceIdState(activeWsId);
 
             const { data: connections } = await supabaseAny
@@ -418,27 +415,21 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
             if (savedProfileId && loadedProfiles.find((p: any) => p.id === savedProfileId)) {
                 setSelectedProfileIdState(savedProfileId);
             } else if (loadedProfiles.length > 0) {
-                const defaultProfile = loadedProfiles.find((p: any) => p.is_patriarch) || loadedProfiles[0];
+                const defaultProfile = loadedProfiles[0];
                 setSelectedProfileId(defaultProfile.id);
             }
         } catch (error) {
             console.error('[DashboardContext] Error refreshing profiles:', error);
         }
-    }, [setSelectedProfileId]);
+    }, [workspaceId, setSelectedProfileId]);
 
     const setWorkspaceId = useCallback((id: string) => {
-        // Troca de tenant: a loja/conta selecionada era do workspace anterior.
-        if (id !== workspaceIdRef.current) resetSelection();
-        workspaceIdRef.current = id;
         setWorkspaceIdState(id);
         localStorage.setItem('lads_active_workspace_id', id);
+        // We will let the useEffect handle refreshing profiles when workspaceId changes if needed,
+        // or just call it here.
         setTimeout(() => refreshProfiles(), 0);
-    }, [refreshProfiles, resetSelection]);
-
-    // Lojas sempre do workspace atual: recarrega quando ele é definido ou trocado.
-    useEffect(() => {
-        if (user && workspaceId) refreshClients();
-    }, [user?.id, workspaceId, refreshClients]);
+    }, [refreshProfiles]);
 
     // =========================================================================
     // 4. SELECTION ACTIONS
@@ -461,53 +452,15 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
         else resetSelection();
     }, [selectClient, resetSelection]);
 
-    // Contas da loja selecionada, já no formato 'act_<n>' (o vínculo é selected_ad_accounts).
-    const selectedStoreAccounts = useMemo(() => {
-        if (viewMode !== 'client' || !selectedClientId) return [];
-        const store = clients.find(c => c.id === selectedClientId);
-        const ids = (store?.selected_ad_accounts || [])
-            .map((raw) => (/^\d+$/.test(raw) ? `act_${raw}` : raw))
-            .filter((id) => ACT_ID_RE.test(id));
-        return [...new Set(ids)];
-    }, [viewMode, selectedClientId, clients]);
-
-    /**
-     * Conta Meta ativa (usada por Assets, Chat da IA, Públicos, UTM, Comentários...).
-     * Conta da loja selecionada: troca só a conta e mantém a loja (modo 'client').
-     * Conta fora da loja: entra no modo 'account', sem loja.
-     */
-    const selectAccount = useCallback((rawAccountId: string) => {
-        const accountId = /^\d+$/.test(rawAccountId) ? `act_${rawAccountId}` : rawAccountId;
-        if (!ACT_ID_RE.test(accountId)) {
-            console.warn('[Dashboard] Conta Meta ignorada: formato inválido (esperado act_<n>).');
-            return;
-        }
+    const selectAccount = useCallback((accountId: string) => {
         setSelectedAccountId(accountId);
-        localStorage.setItem('dashboard_selectedAccountId', accountId);
-        if (viewMode === 'client' && selectedStoreAccounts.includes(accountId)) return;
         setSelectedClientId(null);
         setViewMode('account');
+        localStorage.setItem('dashboard_selectedAccountId', accountId);
         localStorage.removeItem('dashboard_selectedClientId');
         localStorage.removeItem('lever_selected_client_id');
         localStorage.setItem('dashboard_viewMode', 'account');
-    }, [viewMode, selectedStoreAccounts]);
-
-    // Loja selecionada: a conta ativa é sempre uma das contas dela (a primeira, se
-    // nenhuma válida estiver escolhida). Loja sem conta: nenhuma conta ativa.
-    useEffect(() => {
-        if (viewMode !== 'client' || !selectedClientId || !clients.length) return;
-        if (selectedStoreAccounts.length === 0) {
-            if (selectedAccountId) {
-                setSelectedAccountId(null);
-                localStorage.removeItem('dashboard_selectedAccountId');
-            }
-            return;
-        }
-        if (!selectedAccountId || !selectedStoreAccounts.includes(selectedAccountId)) {
-            setSelectedAccountId(selectedStoreAccounts[0]);
-            localStorage.setItem('dashboard_selectedAccountId', selectedStoreAccounts[0]);
-        }
-    }, [viewMode, selectedClientId, clients.length, selectedStoreAccounts, selectedAccountId]);
+    }, []);
 
     // =========================================================================
     // 5. MEMOIZED VALUES
@@ -572,18 +525,20 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
     const selectedClientName = useMemo(() => clientData?.name || localStorage.getItem('dashboard_selectedClientName') || null, [clientData]);
 
     const value = useMemo(() => ({
-        selectedClientId, selectedAccountId, selectedStoreAccounts, selectedProfileId, viewMode,
+        selectedClientId, selectedAccountId, selectedProfileId, viewMode,
         dateFilter, dateRange, setDateFilter, setDateRange, getDateRangeForAPI, dateFilterLabel,
         clients, clientData, selectedClientName, isLoadingClients, refreshClients,
         selectClient, selectAccount, setSelectedClient, setSelectedProfileId, resetSelection,
         profiles, isLoading, refreshProfiles,
+        isAccountWizardOpen, setIsAccountWizardOpen, profilePhotoMap, cacheProfilePhoto,
         workspaceId, workspaces, setWorkspaceId
     }), [
-        selectedClientId, selectedAccountId, selectedStoreAccounts, selectedProfileId, viewMode,
+        selectedClientId, selectedAccountId, selectedProfileId, viewMode,
         dateFilter, dateRange, setDateFilter, setDateRange, getDateRangeForAPI, dateFilterLabel,
         clients, clientData, selectedClientName, isLoadingClients, refreshClients,
         selectClient, selectAccount, setSelectedClient, setSelectedProfileId, resetSelection,
         profiles, isLoading, refreshProfiles,
+        isAccountWizardOpen, profilePhotoMap, cacheProfilePhoto,
         workspaceId, workspaces, setWorkspaceId
     ]);
 
@@ -597,7 +552,7 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
             try {
                 // 1. Recover selection FIRST before refreshing
                 const savedClientId = localStorage.getItem('dashboard_selectedClientId') || localStorage.getItem('lever_selected_client_id');
-                const savedAccountId = readSavedAccountId();
+                const savedAccountId = localStorage.getItem('dashboard_selectedAccountId');
 
                 if (savedClientId) {
                     setSelectedClientId(savedClientId);
@@ -618,7 +573,7 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
                 if (user) {
                     const localWorkspaceId = localStorage.getItem('lastWorkspaceId') || localStorage.getItem('lads_active_workspace_id');
 
-                    if (localWorkspaceId && !workspaceIdRef.current) {
+                    if (localWorkspaceId && !workspaceId) {
                         setWorkspaceIdState(localWorkspaceId);
                     }
                 }

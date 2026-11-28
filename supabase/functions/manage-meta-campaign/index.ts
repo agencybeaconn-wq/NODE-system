@@ -1,189 +1,312 @@
-// Edge function: manage-meta-campaign
-// Altera campanha/conjunto/anúncio na Meta (status, orçamento, nome, UTM,
-// segmentação, copy) ou apaga. Exige login da agência com permissão de escrita;
-// o token é o do perfil dono da conta (_shared/meta.ts), nunca vem do body.
-// O objeto alterado precisa pertencer à conta informada.
-import { instrument } from '../_shared/logger.ts'
-import { z } from 'https://esm.sh/zod@3.25.76'
-import {
-  createAdminClient,
-  errorResponse,
-  getAccountToken,
-  graph,
-  handleCors,
-  HttpError,
-  jsonResponse,
-  metaZ,
-  parseBody,
-  requireAgency,
-} from '../_shared/meta.ts'
-
-const ACTIONS = [
-  'toggle_status',
-  'update_budget',
-  'update_url_tags',
-  'update_name',
-  'update_adset',
-  'update_campaign',
-  'update_ad_copy',
-  'delete',
-] as const
-
-const bodySchema = z.object({
-  action: z.enum(ACTIONS, { errorMap: () => ({ message: 'Ação desconhecida.' }) }),
-  entityId: metaZ.objectId,
-  entityType: z.enum(['campaign', 'adset', 'ad']).optional(),
-  value: z.union([z.string().max(2000), z.number()]).optional(),
-  accountId: metaZ.actId,
-  changes: z.record(z.unknown()).optional(),
-  workspace_id: metaZ.uuid.nullish(),
-})
-
-const TABLE_BY_TYPE: Record<string, string> = { campaign: 'campaigns', adset: 'adsets', ad: 'ads' }
-
-type Dict = Record<string, unknown>
-
-/** Orçamento: número já vem em centavos; texto vem em reais (como antes). */
-function toBudget(v: unknown): number {
-  const n = typeof v === 'number' ? v : parseInt(String(v)) * 100
-  if (!Number.isFinite(n) || n <= 0) throw new HttpError(400, 'Orçamento inválido.')
-  return n
+import { instrument } from "../_shared/logger.ts";
+import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
+import { createClient } from "https://esm.sh/@supabase/supabase-js@2.7.1";
+const corsHeaders = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type"
+};
+const META_API_VERSION = "v24.0";
+// Helper to make Meta API calls with proper body encoding
+async function callMetaApi(url, accessToken, body, method = "POST") {
+  // For complex nested objects (like targeting), use JSON body with Content-Type
+  const hasComplexFields = Object.values(body).some((v)=>typeof v === 'object' && v !== null);
+  if (hasComplexFields) {
+    // Use JSON body for complex fields
+    const response = await fetch(`${url}?access_token=${accessToken}`, {
+      method,
+      headers: {
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify(body)
+    });
+    return response.json();
+  } else {
+    // Use URL params for simple fields
+    const params = new URLSearchParams({
+      ...body,
+      access_token: accessToken
+    });
+    const response = await fetch(`${url}?${params.toString()}`, {
+      method
+    });
+    return response.json();
+  }
 }
-
-function pick(changes: Dict, ...keys: string[]): unknown {
-  for (const k of keys) if (changes[k] !== undefined && changes[k] !== null && changes[k] !== '') return changes[k]
-  return undefined
-}
-
-Deno.serve(instrument('manage-meta-campaign', async (req: Request) => {
-  const pre = handleCors(req)
-  if (pre) return pre
-
+serve(instrument("manage-meta-campaign", async (req)=>{
+  if (req.method === "OPTIONS") {
+    return new Response("ok", {
+      headers: corsHeaders
+    });
+  }
   try {
-    const admin = createAdminClient()
-    const input = await parseBody(req, bodySchema)
-    const ctx = await requireAgency(req, admin, { write: true, workspaceId: input.workspace_id })
-    const { token } = await getAccountToken(admin, ctx.workspaceId, input.accountId)
-    const { action, entityId, entityType, value, accountId } = input
-    const changes = (input.changes ?? {}) as Dict
-
-    // A autorização é por conta: o objeto tem que ser dela.
-    const owner = await graph<{ account_id?: string }>(token, entityId, { fields: 'account_id' })
-    if (owner.account_id && `act_${owner.account_id}` !== accountId) {
-      throw new HttpError(403, 'Este objeto não pertence à conta informada.')
-    }
-
-    const tableName = entityType ? TABLE_BY_TYPE[entityType] : undefined
-
-    if (action === 'delete') {
-      const result = await graph<{ success?: boolean }>(token, entityId, undefined, { method: 'DELETE' })
-      if (result.success && tableName) {
-        const { error: dbError } = await admin.from(tableName).delete().eq('id', entityId)
-        if (dbError) console.error('[manage-meta-campaign] erro ao apagar do banco local:', dbError.message)
+    const supabase = createClient(Deno.env.get("SUPABASE_URL") ?? "", Deno.env.get("SUPABASE_SERVICE_ROLE_KEY", {
+      db: {
+        schema: 'ads'
       }
-      return jsonResponse({ success: true, meta_response: result })
+    }) ?? "");
+    // Extended payload:
+    // action: 'toggle_status' | 'update_budget' | 'update_url_tags' | 'delete' | 
+    //         'update_name' | 'update_adset' | 'update_campaign' | 'update_ad_copy'
+    // entityId: ID da campanha/conjunto/anúncio
+    // entityType: 'campaign' | 'adset' | 'ad'
+    // value: Novo valor (para ações simples)
+    // changes: Objeto com campos a atualizar (para ações complexas)
+    // accountId: ID da conta para buscar o token
+    const { action, entityId, entityType, value, accountId, changes } = await req.json();
+    if (!entityId || !accountId) {
+      throw new Error("Parâmetros incompletos (entityId, accountId).");
     }
-
-    const body: Dict = {}
-    const dbUpdateData: Dict = {}
-    const exigeValor = () => {
-      if (value === undefined || value === '') throw new HttpError(400, `value é obrigatório para ${action}.`)
-      return value
+    // 1. Buscar token da conta
+    const { data: account, error: accountError } = await supabase.from("ad_accounts").select("access_token, meta_account_id").eq("id", accountId).single();
+    if (accountError || !account) {
+      throw new Error("Conta de anúncios não encontrada ou sem token.");
     }
-
-    if (action === 'toggle_status') {
-      body.status = dbUpdateData.status = exigeValor()
-    } else if (action === 'update_budget') {
-      body.daily_budget = dbUpdateData.daily_budget = exigeValor()
-    } else if (action === 'update_url_tags') {
-      body.url_tags = exigeValor()
-    } else if (action === 'update_name') {
-      body.name = dbUpdateData.name = exigeValor()
-    } else if (action === 'update_adset') {
-      if (!input.changes) throw new HttpError(400, 'changes é obrigatório para update_adset.')
-      if (changes.name) body.name = dbUpdateData.name = changes.name
-      const budget = pick(changes, 'daily_budget', 'dailyBudget')
-      if (budget !== undefined) body.daily_budget = dbUpdateData.daily_budget = toBudget(budget)
-      const og = pick(changes, 'optimization_goal', 'optimizationGoal')
-      if (og !== undefined) body.optimization_goal = dbUpdateData.optimization_goal = og
-      const be = pick(changes, 'billing_event', 'billingEvent')
-      if (be !== undefined) body.billing_event = dbUpdateData.billing_event = be
-      const bid = pick(changes, 'bid_amount', 'bidAmount')
-      if (bid !== undefined) body.bid_amount = dbUpdateData.bid_amount = bid
-      const po = pick(changes, 'promoted_object', 'promotedObject')
-      if (po !== undefined) body.promoted_object = dbUpdateData.promoted_object = po
-
-      const t = changes.targeting as Dict | undefined
-      if (t && typeof t === 'object') {
-        const targeting: Dict = {}
-        if (t.age_min !== undefined) targeting.age_min = t.age_min
-        if (t.age_max !== undefined) targeting.age_max = t.age_max
-        if (t.genders) targeting.genders = Array.isArray(t.genders) ? t.genders : [t.genders]
-        if (t.geo_locations) targeting.geo_locations = t.geo_locations
-        if (t.flexible_spec) targeting.flexible_spec = t.flexible_spec
-        if (t.targeting_automation) targeting.targeting_automation = t.targeting_automation
+    const accessToken = account.access_token;
+    const metaAccountId = account.meta_account_id;
+    const url = `https://graph.facebook.com/${META_API_VERSION}/${entityId}`;
+    let body = {};
+    let dbUpdateData = {};
+    // ===========================================
+    // ACTION: toggle_status
+    // ===========================================
+    if (action === "toggle_status") {
+      if (!value) throw new Error("value é obrigatório para toggle_status");
+      body.status = value;
+      dbUpdateData.status = value;
+    } else if (action === "update_budget") {
+      if (!value) throw new Error("value é obrigatório para update_budget");
+      body.daily_budget = value;
+      dbUpdateData.daily_budget = value;
+    } else if (action === "update_url_tags") {
+      if (!value) throw new Error("value é obrigatório para update_url_tags");
+      body.url_tags = value;
+    } else if (action === "update_name") {
+      if (!value) throw new Error("value é obrigatório para update_name");
+      body.name = value;
+      dbUpdateData.name = value;
+    } else if (action === "update_adset") {
+      if (!changes) throw new Error("changes é obrigatório para update_adset");
+      console.log(`[Meta API] Update AdSet ${entityId}:`, changes);
+      // Map frontend field names to Meta API field names
+      if (changes.name) {
+        body.name = changes.name;
+        dbUpdateData.name = changes.name;
+      }
+      if (changes.daily_budget || changes.dailyBudget) {
+        const budget = changes.daily_budget || changes.dailyBudget;
+        body.daily_budget = typeof budget === 'number' ? budget : parseInt(budget) * 100;
+        dbUpdateData.daily_budget = body.daily_budget;
+      }
+      if (changes.optimization_goal || changes.optimizationGoal) {
+        body.optimization_goal = changes.optimization_goal || changes.optimizationGoal;
+        dbUpdateData.optimization_goal = body.optimization_goal;
+      }
+      if (changes.billing_event || changes.billingEvent) {
+        body.billing_event = changes.billing_event || changes.billingEvent;
+        dbUpdateData.billing_event = body.billing_event;
+      }
+      if (changes.bid_amount || changes.bidAmount) {
+        body.bid_amount = changes.bid_amount || changes.bidAmount;
+        dbUpdateData.bid_amount = body.bid_amount;
+      }
+      if (changes.promoted_object || changes.promotedObject) {
+        const po = changes.promoted_object || changes.promotedObject;
+        body.promoted_object = po;
+        dbUpdateData.promoted_object = po;
+      }
+      // Targeting - complex nested object
+      if (changes.targeting) {
+        const targeting = {};
+        if (changes.targeting.age_min !== undefined) {
+          targeting.age_min = changes.targeting.age_min;
+        }
+        if (changes.targeting.age_max !== undefined) {
+          targeting.age_max = changes.targeting.age_max;
+        }
+        if (changes.targeting.genders) {
+          targeting.genders = Array.isArray(changes.targeting.genders) ? changes.targeting.genders : [
+            changes.targeting.genders
+          ];
+        }
+        if (changes.targeting.geo_locations) {
+          targeting.geo_locations = changes.targeting.geo_locations;
+        }
+        if (changes.targeting.flexible_spec) {
+          targeting.flexible_spec = changes.targeting.flexible_spec;
+        }
+        if (changes.targeting.targeting_automation) {
+          targeting.targeting_automation = changes.targeting.targeting_automation;
+        }
         if (Object.keys(targeting).length > 0) {
-          body.targeting = targeting
-          dbUpdateData.targeting = t
+          body.targeting = targeting;
+          dbUpdateData.targeting = changes.targeting;
         }
       }
-      if (Object.keys(body).length === 0) throw new HttpError(400, 'Nenhum campo válido para atualizar no conjunto.')
-    } else if (action === 'update_campaign') {
-      if (!input.changes) throw new HttpError(400, 'changes é obrigatório para update_campaign.')
-      if (changes.name) body.name = dbUpdateData.name = changes.name
-      const daily = pick(changes, 'daily_budget', 'dailyBudget')
-      if (daily !== undefined) body.daily_budget = dbUpdateData.daily_budget = toBudget(daily)
-      const lifetime = pick(changes, 'lifetime_budget', 'lifetimeBudget')
-      if (lifetime !== undefined) body.lifetime_budget = dbUpdateData.lifetime_budget = toBudget(lifetime)
-      const bs = pick(changes, 'bid_strategy', 'bidStrategy')
-      if (bs !== undefined) body.bid_strategy = dbUpdateData.bid_strategy = bs
-      const cap = pick(changes, 'spend_cap', 'spendCap')
-      if (cap !== undefined) body.spend_cap = cap
-      if (Object.keys(body).length === 0) throw new HttpError(400, 'Nenhum campo válido para atualizar na campanha.')
-    } else if (action === 'update_ad_copy') {
-      if (!input.changes) throw new HttpError(400, 'changes é obrigatório para update_ad_copy.')
-      const adInfo = await graph<{
-        creative?: { object_story_spec?: { page_id?: string; link_data?: Dict }; instagram_actor_id?: string }
-      }>(token, entityId, { fields: 'creative{object_story_spec,instagram_actor_id},adset_id' })
-
-      const current = adInfo.creative?.object_story_spec ?? {}
-      const pageId = current.page_id || (changes.page_id as string | undefined)
-      const instagramActorId = adInfo.creative?.instagram_actor_id || (changes.instagram_actor_id as string | undefined)
-      if (!pageId) throw new HttpError(400, 'page_id é obrigatório para criar o criativo.')
-
-      const linkData = (current.link_data ?? {}) as Dict & { call_to_action?: { type?: string } }
-      const newLinkData: Dict = {
-        link: changes.destination_url || linkData.link,
-        message: changes.primary_text !== undefined ? changes.primary_text : linkData.message,
-        name: changes.headline !== undefined ? changes.headline : linkData.name,
-        description: changes.description !== undefined ? changes.description : linkData.description,
-        call_to_action: { type: changes.cta_type || linkData.call_to_action?.type || 'LEARN_MORE' },
+      if (Object.keys(body).length === 0) {
+        throw new Error("Nenhum campo válido para atualizar no AdSet");
       }
-      const imageHash = changes.image_hash || linkData.image_hash
-      if (imageHash) newLinkData.image_hash = imageHash
-      const newObjectStorySpec = { page_id: pageId, link_data: newLinkData }
-
-      const created = await graph<{ id: string }>(token, `${accountId}/adcreatives`, undefined, {
-        method: 'POST',
-        body: {
-          name: `Updated Creative - ${new Date().toISOString()}`,
-          object_story_spec: newObjectStorySpec,
-          ...(instagramActorId ? { instagram_actor_id: instagramActorId } : {}),
-        },
-      })
-      body.creative = { creative_id: created.id }
-      dbUpdateData.creative = { object_story_spec: newObjectStorySpec, creative_id: created.id }
+    } else if (action === "update_campaign") {
+      if (!changes) throw new Error("changes é obrigatório para update_campaign");
+      console.log(`[Meta API] Update Campaign ${entityId}:`, changes);
+      if (changes.name) {
+        body.name = changes.name;
+        dbUpdateData.name = changes.name;
+      }
+      if (changes.daily_budget || changes.dailyBudget) {
+        const budget = changes.daily_budget || changes.dailyBudget;
+        body.daily_budget = typeof budget === 'number' ? budget : parseInt(budget) * 100;
+        dbUpdateData.daily_budget = body.daily_budget;
+      }
+      if (changes.lifetime_budget || changes.lifetimeBudget) {
+        const budget = changes.lifetime_budget || changes.lifetimeBudget;
+        body.lifetime_budget = typeof budget === 'number' ? budget : parseInt(budget) * 100;
+        dbUpdateData.lifetime_budget = body.lifetime_budget;
+      }
+      if (changes.bid_strategy || changes.bidStrategy) {
+        body.bid_strategy = changes.bid_strategy || changes.bidStrategy;
+        dbUpdateData.bid_strategy = body.bid_strategy;
+      }
+      if (changes.spend_cap || changes.spendCap) {
+        body.spend_cap = changes.spend_cap || changes.spendCap;
+      }
+      if (Object.keys(body).length === 0) {
+        throw new Error("Nenhum campo válido para atualizar na Campaign");
+      }
+    } else if (action === "update_ad_copy") {
+      if (!changes) throw new Error("changes é obrigatório para update_ad_copy");
+      if (!metaAccountId) throw new Error("meta_account_id é obrigatório para criar AdCreative");
+      console.log(`[Meta API] Update Ad Copy for ${entityId}:`, changes);
+      // First, we need to get the current ad to get its page_id and other info
+      const adInfoResponse = await fetch(`https://graph.facebook.com/${META_API_VERSION}/${entityId}?fields=creative{object_story_spec,instagram_actor_id},adset_id&access_token=${accessToken}`);
+      const adInfo = await adInfoResponse.json();
+      if (adInfo.error) {
+        throw new Error(`Erro ao buscar info do Ad: ${adInfo.error.message}`);
+      }
+      const currentCreative = adInfo.creative?.object_story_spec || {};
+      const pageId = currentCreative.page_id || changes.page_id;
+      const instagramActorId = adInfo.creative?.instagram_actor_id || changes.instagram_actor_id;
+      if (!pageId) {
+        throw new Error("page_id é obrigatório para criar AdCreative");
+      }
+      // Build new object_story_spec with updated copy
+      const linkData = currentCreative.link_data || {};
+      const newObjectStorySpec = {
+        page_id: pageId,
+        link_data: {
+          link: changes.destination_url || linkData.link,
+          message: changes.primary_text !== undefined ? changes.primary_text : linkData.message,
+          name: changes.headline !== undefined ? changes.headline : linkData.name,
+          description: changes.description !== undefined ? changes.description : linkData.description,
+          call_to_action: {
+            type: changes.cta_type || linkData.call_to_action?.type || 'LEARN_MORE'
+          }
+        }
+      };
+      // Preserve image/video hash if not changed
+      if (changes.image_hash) {
+        newObjectStorySpec.link_data.image_hash = changes.image_hash;
+      } else if (linkData.image_hash) {
+        newObjectStorySpec.link_data.image_hash = linkData.image_hash;
+      }
+      // Create new AdCreative
+      const creativeUrl = `https://graph.facebook.com/${META_API_VERSION}/${metaAccountId}/adcreatives`;
+      const creativeBody = {
+        name: `Updated Creative - ${new Date().toISOString()}`,
+        object_story_spec: newObjectStorySpec,
+        ...instagramActorId ? {
+          instagram_actor_id: instagramActorId
+        } : {}
+      };
+      console.log(`[Meta API] Creating new AdCreative:`, creativeBody);
+      const createCreativeResult = await callMetaApi(creativeUrl, accessToken, creativeBody);
+      if (createCreativeResult.error) {
+        throw new Error(`Erro ao criar AdCreative: ${createCreativeResult.error.message}`);
+      }
+      const newCreativeId = createCreativeResult.id;
+      console.log(`[Meta API] New AdCreative created: ${newCreativeId}`);
+      // Update the Ad to use the new creative
+      body.creative = {
+        creative_id: newCreativeId
+      };
+      // Update local DB with new copy info
+      dbUpdateData.creative = {
+        object_story_spec: newObjectStorySpec,
+        creative_id: newCreativeId
+      };
+    } else if (action === "delete") {
+      console.log(`[Meta API] Deleting ${entityType} ${entityId}`);
+      const result = await callMetaApi(url, accessToken, {}, "DELETE");
+      if (result.error) {
+        console.error("[Meta API Error]", result.error);
+        throw new Error(`Erro no Meta: ${result.error.message}`);
+      }
+      if (result.success) {
+        const tableMap = {
+          'campaign': 'campaigns',
+          'adset': 'adsets',
+          'ad': 'ads'
+        };
+        const tableName = tableMap[entityType];
+        if (tableName) {
+          const { error: dbError } = await supabase.from(tableName).delete().eq('id', entityId);
+          if (dbError) console.error("Erro ao deletar do banco local:", dbError);
+        }
+      }
+      return new Response(JSON.stringify({
+        success: true,
+        meta_response: result
+      }), {
+        headers: {
+          ...corsHeaders,
+          "Content-Type": "application/json"
+        }
+      });
+    } else {
+      throw new Error(`Ação desconhecida: ${action}`);
     }
-
-    const result = await graph<{ success?: boolean }>(token, entityId, undefined, { method: 'POST', body })
-
-    if (result.success && tableName && Object.keys(dbUpdateData).length > 0) {
-      const { error: dbError } = await admin.from(tableName).update(dbUpdateData).eq('id', entityId)
-      if (dbError) console.error('[manage-meta-campaign] erro ao atualizar banco local:', dbError.message)
+    // ===========================================
+    // Execute the update (for all non-delete actions)
+    // ===========================================
+    console.log(`[Meta API] Updating ${entityType} ${entityId}:`, body);
+    const result = await callMetaApi(url, accessToken, body);
+    if (result.error) {
+      console.error("[Meta API Error]", result.error);
+      throw new Error(`Erro no Meta: ${result.error.message}`);
     }
-
-    return jsonResponse({ success: true, meta_response: result, updated_fields: Object.keys(body) })
-  } catch (err) {
-    return errorResponse(err, 'manage-meta-campaign')
+    // Update local database
+    if (result.success && Object.keys(dbUpdateData).length > 0) {
+      const tableMap = {
+        'campaign': 'campaigns',
+        'adset': 'adsets',
+        'ad': 'ads'
+      };
+      const tableName = tableMap[entityType];
+      if (tableName) {
+        const { error: dbError } = await supabase.from(tableName).update(dbUpdateData).eq('id', entityId);
+        if (dbError) console.error("Erro ao atualizar banco local:", dbError);
+        else console.log(`[DB] Updated ${tableName} ${entityId}:`, dbUpdateData);
+      }
+    }
+    return new Response(JSON.stringify({
+      success: true,
+      meta_response: result,
+      updated_fields: Object.keys(body)
+    }), {
+      headers: {
+        ...corsHeaders,
+        "Content-Type": "application/json"
+      }
+    });
+  } catch (error) {
+    console.error("[manage-meta-campaign] Error:", error);
+    return new Response(JSON.stringify({
+      error: error.message
+    }), {
+      status: 400,
+      headers: {
+        ...corsHeaders,
+        "Content-Type": "application/json"
+      }
+    });
   }
-}))
+}));

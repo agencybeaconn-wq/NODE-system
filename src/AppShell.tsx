@@ -24,6 +24,7 @@ import { DashboardProvider } from './contexts/DashboardContext';
 import { PermissionsProvider } from './contexts/PermissionsContext';
 import { TasksProvider } from './contexts/TasksContext';
 import { ChatProvider } from './contexts/ChatContext';
+import { AccountWizardContainer } from './components/AccountWizardContainer';
 
 export default function AppShell() {
     return (
@@ -36,6 +37,7 @@ export default function AppShell() {
                             <ChatProvider>
                                 <Toaster />
                                 <Sonner />
+                                <AccountWizardContainer />
                                 <Outlet />
                             </ChatProvider>
                         </TasksProvider>

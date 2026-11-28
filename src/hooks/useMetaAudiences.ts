@@ -1,7 +1,6 @@
 import { useState, useEffect } from 'react';
 import { supabase } from '@/integrations/supabase/client';
 import { useDashboard } from '@/contexts/DashboardContext';
-import { getEdgeErrorMessage } from '@/lib/edgeError';
 
 export interface MetaAudience {
     id: string;
@@ -35,15 +34,28 @@ export function useMetaAudiences() {
             setIsLoading(true);
             setError(null);
             try {
-                // O token Meta é resolvido no servidor pela conta.
+                // Obter o token de acesso para a conta selecionada
+                const { data: accountData, error: accountError } = await supabase
+                    .from('ad_accounts')
+                    .select('access_token')
+                    .eq('id', selectedAccountId)
+                    .maybeSingle();
+
+                if (accountError) throw accountError;
+
+                if (!accountData?.access_token) {
+                    throw new Error('Conta de anúncios sem token de acesso válido.');
+                }
+
                 const { data, error: funcError } = await supabase.functions.invoke('manage-custom-audiences', {
                     body: {
                         action: 'LIST',
-                        accountId: selectedAccountId
+                        accountId: selectedAccountId,
+                        accessToken: accountData.access_token
                     }
                 });
 
-                if (funcError) throw new Error(await getEdgeErrorMessage(funcError, funcError.message));
+                if (funcError) throw funcError;
                 if (data.error) throw new Error(data.error);
 
                 setMetaAudiences(data.audiences || []);
@@ -63,15 +75,26 @@ export function useMetaAudiences() {
         if (!selectedAccountId) return;
 
         try {
+            const { data: accountData, error: accountError } = await supabase
+                .from('ad_accounts')
+                .select('access_token')
+                .eq('id', selectedAccountId)
+                .maybeSingle();
+
+            if (accountError || !accountData?.access_token) {
+                throw new Error('Erro de autenticação ao tentar excluir público.');
+            }
+
             const { data, error: funcError } = await supabase.functions.invoke('manage-custom-audiences', {
                 body: {
                     action: 'DELETE',
                     accountId: selectedAccountId,
+                    accessToken: accountData.access_token,
                     audienceId
                 }
             });
 
-            if (funcError) throw new Error(await getEdgeErrorMessage(funcError, funcError.message));
+            if (funcError) throw funcError;
             if (data.error) throw new Error(data.error);
 
             // Update local state

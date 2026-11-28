@@ -1117,6 +1117,58 @@
         "add_new_account": "Connect New Account",
         "title": "Integrations",
         "subtitle": "Connect your ad accounts and other platforms for a complete overview.",
+        "fb_profiles": {
+            "title": "Meta Ads",
+            "description": "Manage your Facebook and Instagram campaigns, audiences, and creatives.",
+            "connect_button": "Connect",
+            "profile_count": "Profiles ({{count}}/{{total}})",
+            "empty": {
+                "title": "No profiles connected",
+                "desc": "Connect a Facebook profile to intelligently manage your ads.",
+                "button": "Connect First Profile",
+                "prompt": "Connect your profile to start and manage your ads."
+            },
+            "add_button": "Add Profile",
+            "add_another": "Add another profile",
+            "main": "Main",
+            "make_main": "Make Main",
+            "expired": "Expired",
+            "blocked": "Blocked",
+            "renew": "Renew"
+        },
+        "wizard": {
+            "title": "Add Accounts",
+            "select_bm": "Select Business Manager",
+            "accounts_in": "Accounts in {{name}}",
+            "configure_defaults": "Configure Default Assets",
+            "loading_meta": "Loading Meta data...",
+            "already_added": "Already added",
+            "continue_selected": "Continue ({{count}} selected)",
+            "back": "Back",
+            "syncing_assets": "Syncing assets...",
+            "type": "Type",
+            "default_page": "Default Page",
+            "default_instagram": "Default Instagram",
+            "default_pixel": "Default Pixel",
+            "default_url": "Default URL",
+            "lead_form": "Lead Form",
+            "select_placeholder": "Select...",
+            "select_form_placeholder": "Select form...",
+            "save_and_finish": "Save All and Finish",
+            "toasts": {
+                "configured": "Accounts Configured!",
+                "accounts_added": "{{count}} accounts added.",
+                "create_workspace": "Could not create workspace",
+                "token_not_returned": "Token not returned",
+                "wizard_start": "Error starting wizard",
+                "get_token": "Could not get token",
+                "no_profile": "No Facebook profile connected",
+                "connect_first": "Go to Connections to connect your profile first.",
+                "token_error": "Could not obtain token",
+                "fetch_error": "Error fetching accounts",
+                "save_error": "Error saving"
+            }
+        },
         "google_ads": {
             "desc": "Connect your Google Ads account to unify your reports.",
             "working_on_it": "Google Ads integration is under development and will be released soon for all users."

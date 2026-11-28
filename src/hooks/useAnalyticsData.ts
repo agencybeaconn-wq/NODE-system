@@ -6,7 +6,6 @@ import { useTranslation } from "react-i18next";
 import type { DateRange } from "react-day-picker";
 import { getTodayInBrazil, formatDateInBrazil, getTodayStringInBrazil } from "@/lib/dateUtils";
 import { useDashboard } from "@/contexts/DashboardContext";
-import { normalizeAccountIds } from "@/hooks/useOverviewMetrics";
 
 export type AnalyticsTab = 'ecommerce' | 'leadgen' | 'infoproduct' | 'all';
 export type FilterType = "today" | "7d" | "month" | "custom";
@@ -103,7 +102,7 @@ export function useAnalyticsData(
     const [topCreatives, setTopCreatives] = useState<TopCreative[]>([]);
     const [isLoading, setIsLoading] = useState(false);
     const { t, i18n } = useTranslation();
-    const { selectedAccountId, selectedClientId, viewMode, clients } = useDashboard();
+    const { selectedAccountId, selectedClientId, viewMode } = useDashboard();
 
     const bounds = useMemo(() => getBounds(filterType, customRange), [filterType, customRange]);
 
@@ -113,23 +112,19 @@ export function useAnalyticsData(
             const { data: { user } } = await supabase.auth.getUser();
             if (!user) return;
 
-            // 1. Identificar Contas ('act_<n>', mesmo formato de campaigns.account_id)
-            let rawIds: string[] = [];
+            // 1. Identificar Contas
+            let accountIds: string[] = [];
+
             if (viewMode === 'account' && selectedAccountId) {
-                rawIds = [selectedAccountId];
+                accountIds = [selectedAccountId];
             } else if (viewMode === 'client' && selectedClientId) {
-                // Loja: contas de agency_clients.selected_ad_accounts (podem ser de BMs diferentes)
-                const { data: store } = await supabase
-                    .from('agency_clients')
-                    .select('selected_ad_accounts')
-                    .eq('id', selectedClientId)
-                    .maybeSingle();
-                rawIds = store?.selected_ad_accounts || [];
+                const { data: cls } = await supabase.from('client_ad_accounts').select('ad_account_id').eq('client_id', selectedClientId);
+                if (cls) accountIds = cls.map(c => c.ad_account_id);
             } else {
-                // Visão geral: contas vinculadas às lojas do workspace atual
-                rawIds = clients.flatMap((c) => c.selected_ad_accounts || []);
+                // Fallback or All Active
+                const { data: accs } = await supabase.from('ad_accounts').select('id').eq('user_id', user.id).eq('status', 'ACTIVE');
+                if (accs) accountIds = accs.map(a => a.id);
             }
-            const accountIds = normalizeAccountIds(rawIds);
 
             if (accountIds.length === 0) {
                 setMetrics(INITIAL_METRICS); setCharts(INITIAL_CHARTS); setTopCreatives([]);
@@ -356,7 +351,7 @@ export function useAnalyticsData(
         } finally {
             setIsLoading(false);
         }
-    }, [selectedAccountId, selectedClientId, viewMode, activeTab, bounds, clients]);
+    }, [selectedAccountId, selectedClientId, viewMode, activeTab, bounds]);
 
     useEffect(() => {
         loadData();

@@ -43,6 +43,7 @@ Se preferir não usar CLI:
    - `supabase/functions/sync-meta-campaigns/index.ts`
    - `supabase/functions/shopify-auth-start/index.ts`
    - `supabase/functions/shopify-oauth-callback/index.ts`
+   - `supabase/functions/list-ad-accounts/index.ts`
    - `supabase/functions/list-pixels/index.ts`
 
 ---
@@ -180,6 +181,7 @@ Para verificar se as funções foram deployadas com sucesso:
    - ✅ sync-meta-campaigns
    - ✅ shopify-auth-start
    - ✅ shopify-oauth-callback
+   - ✅ list-ad-accounts
    - ✅ list-pixels
 
 Se alguma função não aparecer, ela não foi deployada.

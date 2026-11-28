@@ -16,7 +16,6 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { useTranslation } from "react-i18next";
-import { getEdgeErrorMessage } from "@/lib/edgeError";
 
 interface MetaAsset {
     id: string; // Required ID
@@ -138,6 +137,13 @@ const Assets = () => {
         queryKey: ['meta-assets', selectedAccountId, limit, selectedTab, cursors], // Added specific dependencies
         queryFn: async () => {
             if (!selectedAccountId) return [];
+            const { data: accountData } = await supabase
+                .from('ad_accounts')
+                .select('access_token')
+                .eq('id', selectedAccountId)
+                .single();
+
+            if (!accountData?.access_token) throw new Error("Access token not found.");
 
             // Map frontend tab to backend type
             let type = 'ALL';
@@ -148,13 +154,14 @@ const Assets = () => {
                 body: {
                     accountId: selectedAccountId,
                     action: 'LIST',
+                    accessToken: accountData.access_token,
                     limit: parseInt(limit),
                     type,
                     cursors
                 }
             });
 
-            if (error || data?.error) throw new Error(error ? await getEdgeErrorMessage(error, error.message) : data.error);
+            if (error || data.error) throw new Error(error?.message || data.error);
 
             // Debug: Log the full response structure
             console.log('📄 [ASSETS] Full data response:', JSON.stringify(data, null, 2));
@@ -350,7 +357,9 @@ const Assets = () => {
     // Upload Mutation (Meta)
     const uploadMutation = useMutation({
         mutationFn: async (file: File) => {
-            if (!selectedAccountId) throw new Error("Nenhuma conta de anúncios selecionada");
+            if (!selectedAccountId) throw new Error("No account selected");
+            const { data: accountData } = await supabase.from('ad_accounts').select('access_token').eq('id', selectedAccountId).single();
+            if (!accountData?.access_token) throw new Error("Access token not found");
 
             const buffer = await file.arrayBuffer();
             const bytes = new Uint8Array(buffer);
@@ -362,12 +371,13 @@ const Assets = () => {
                 body: {
                     accountId: selectedAccountId,
                     action: 'UPLOAD',
+                    accessToken: accountData.access_token,
                     fileData: base64,
                     fileName: file.name
                 }
             });
 
-            if (error || data?.error) throw new Error(error ? await getEdgeErrorMessage(error, error.message) : data.error);
+            if (error || data.error) throw new Error(error?.message || data.error);
             return data;
         },
         onSuccess: () => {

@@ -1,6 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
 import { supabase } from "@/integrations/supabase/client";
-import { getEdgeErrorMessage } from "@/lib/edgeError";
 
 export interface Identity {
     id: string;
@@ -32,7 +31,7 @@ export function useAdIdentities(accountId?: string) {
 
             console.log("🔍 [useAdIdentities] Raw Response:", { data, error, success: data?.success });
 
-            if (error) throw new Error(await getEdgeErrorMessage(error, error.message));
+            if (error) throw error;
             if (!data.success) throw new Error(data.error || "Erro ao buscar identidades");
 
             console.log("✅ [useAdIdentities] Pages found:", data.pages?.length || 0);

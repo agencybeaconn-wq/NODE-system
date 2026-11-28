@@ -38,7 +38,6 @@ import {
     Pencil
 } from "lucide-react";
 import nodeTile from "@/assets/node-tile.png";
-import { getEdgeErrorMessage } from "@/lib/edgeError";
 
 const MetaLogo = ({ className }: { className?: string }) => (
     <svg
@@ -182,7 +181,7 @@ const AutomationsInner = () => {
     const [isDialogOpen, setIsDialogOpen] = useState(false);
     const [isSyncing, setIsSyncing] = useState(false);
     const [activeTab, setActiveTab] = useState("rules");
-    const { selectedAccountId, workspaceId } = useDashboard();
+    const { selectedAccountId } = useDashboard();
     const { toast } = useToast();
 
     const ACTION_LABELS: Record<string, { label: string; icon: React.ReactNode; color: string }> = {
@@ -276,6 +275,50 @@ const AutomationsInner = () => {
         },
     ];
 
+    const [accessToken, setAccessToken] = useState<string | null>(null);
+    const [workspaceId, setWorkspaceId] = useState<string | null>(null);
+
+    useEffect(() => {
+        const fetchTokenAndWorkspace = async () => {
+            if (!selectedAccountId) return;
+            try {
+                const { data: { user } } = await supabase.auth.getUser();
+                if (!user) return;
+
+                const { data: account } = await (supabase as any)
+                    .from("ad_accounts")
+                    .select("access_token")
+                    .eq("id", selectedAccountId)
+                    .single();
+
+                if (account?.access_token) setAccessToken(account.access_token);
+
+                let foundWorkspaceId = null;
+                const { data: ownWorkspace } = await (supabase as any)
+                    .from('workspaces')
+                    .select('id')
+                    .eq('owner_id', user.id)
+                    .maybeSingle();
+
+                if (ownWorkspace) {
+                    foundWorkspaceId = ownWorkspace.id;
+                } else {
+                    const { data: membership } = await (supabase as any)
+                        .from('team_members')
+                        .select('workspace_id')
+                        .eq('user_id', user.id)
+                        .eq('status', 'active')
+                        .maybeSingle();
+                    if (membership) foundWorkspaceId = membership.workspace_id;
+                }
+                if (foundWorkspaceId) setWorkspaceId(foundWorkspaceId);
+            } catch (error) {
+                console.error("Error fetching token/workspace:", error);
+            }
+        };
+        fetchTokenAndWorkspace();
+    }, [selectedAccountId, toast]);
+
     const [newRule, setNewRule] = useState({
         name: "",
         description: "",
@@ -291,10 +334,12 @@ const AutomationsInner = () => {
     });
 
     useEffect(() => {
-        if (selectedAccountId) {
+        if (selectedAccountId && accessToken) {
             syncFromMeta().then(() => loadRules());
+        } else if (selectedAccountId) {
+            loadRules();
         }
-    }, [selectedAccountId]);
+    }, [selectedAccountId, accessToken]);
 
     const syncFromMeta = async () => {
         setIsSyncing(true);
@@ -302,12 +347,13 @@ const AutomationsInner = () => {
             const { data, error } = await supabase.functions.invoke("manage-ad-rules", {
                 body: {
                     action: "SYNC_FROM_META",
-                    accountId: selectedAccountId
+                    accountId: selectedAccountId,
+                    accessToken
                 },
             });
             if (error) {
-                toast({ title: t('automations_tab.toasts.sync_error', 'Erro ao sincronizar'), description: await getEdgeErrorMessage(error, error.message), variant: "destructive" });
-            } else if (data?.sync?.deletedCount > 0 || data.sync?.updatedCount > 0) {
+                toast({ title: t('automations_tab.toasts.sync_error', 'Erro ao sincronizar'), description: error.message, variant: "destructive" });
+            } else if (data.sync?.deletedCount > 0 || data.sync?.updatedCount > 0) {
                 toast({
                     title: t('automations_tab.toasts.synced_title', 'Sincronizado!'),
                     description: t('automations_tab.toasts.synced_desc', '{{deleted}} removidas, {{updated}} atualizadas', { deleted: data.sync.deletedCount, updated: data.sync.updatedCount })
@@ -326,7 +372,7 @@ const AutomationsInner = () => {
             const { data, error } = await supabase.functions.invoke("manage-ad-rules", {
                 body: { action: "READ_ALL", accountId: selectedAccountId },
             });
-            if (error) throw new Error(await getEdgeErrorMessage(error, error.message));
+            if (error) throw error;
             setRules(data.rules || []);
         } catch (error: any) {
             toast({ title: t('automations_tab.toasts.create_error', 'Erro'), description: error.message, variant: "destructive" });
@@ -340,7 +386,7 @@ const AutomationsInner = () => {
             const { data, error } = await supabase.functions.invoke("manage-ad-rules", {
                 body: { action: "GET_HISTORY", ruleId },
             });
-            if (error) throw new Error(await getEdgeErrorMessage(error, error.message));
+            if (error) throw error;
             setLogs(data.logs || []);
         } catch (error: any) {
             console.error("Error loading history:", error);
@@ -364,15 +410,11 @@ const AutomationsInner = () => {
     const handleToggleRule = async (ruleId: string) => {
         try {
             const { data, error } = await supabase.functions.invoke("manage-ad-rules", {
-                body: { action: "TOGGLE", ruleId },
+                body: { action: "TOGGLE", ruleId, accessToken },
             });
-            if (error) throw new Error(await getEdgeErrorMessage(error, error.message));
+            if (error) throw error;
             setRules((prev) => prev.map((r) => (r.id === ruleId ? { ...r, status: data.rule.status } : r)));
-            if (data?.meta_warning) {
-                toast({ title: 'Atualizada só no sistema', description: data.meta_warning, variant: "destructive" });
-            } else {
-                toast({ title: t('automations_tab.toasts.rule_updated', 'Regra atualizada!') });
-            }
+            toast({ title: t('automations_tab.toasts.rule_updated', 'Regra atualizada!') });
         } catch (error: any) {
             toast({ title: t('automations_tab.toasts.create_error', 'Erro'), description: error.message, variant: "destructive" });
         }
@@ -381,16 +423,12 @@ const AutomationsInner = () => {
     const handleDeleteRule = async (ruleId: string) => {
         if (!confirm(t('automations_tab.delete_confirm', 'Tem certeza que deseja excluir esta regra?'))) return;
         try {
-            const { data, error } = await supabase.functions.invoke("manage-ad-rules", {
-                body: { action: "DELETE", ruleId },
+            const { error } = await supabase.functions.invoke("manage-ad-rules", {
+                body: { action: "DELETE", ruleId, accessToken },
             });
-            if (error) throw new Error(await getEdgeErrorMessage(error, error.message));
+            if (error) throw error;
             setRules((prev) => prev.filter((r) => r.id !== ruleId));
-            if (data?.meta_warning) {
-                toast({ title: 'Excluída só no sistema', description: data.meta_warning, variant: "destructive" });
-            } else {
-                toast({ title: t('automations_tab.toasts.rule_deleted', 'Regra excluída!') });
-            }
+            toast({ title: t('automations_tab.toasts.rule_deleted', 'Regra excluída!') });
         } catch (error: any) {
             toast({ title: t('automations_tab.toasts.create_error', 'Erro'), description: error.message, variant: "destructive" });
         }
@@ -399,9 +437,9 @@ const AutomationsInner = () => {
     const handlePreviewRule = async (ruleId: string) => {
         try {
             const { data, error } = await supabase.functions.invoke("manage-ad-rules", {
-                body: { action: "PREVIEW", ruleId },
+                body: { action: "PREVIEW", ruleId, accessToken },
             });
-            if (error) throw new Error(await getEdgeErrorMessage(error, error.message));
+            if (error) throw error;
             toast({
                 title: t('automations_tab.toasts.preview_title', 'Preview da Regra'),
                 description: t('automations_tab.toasts.preview_desc', '{{count}} entidades correspondem aos critérios.', { count: data.preview?.data?.length || 0 }),
@@ -459,9 +497,9 @@ const AutomationsInner = () => {
             }
 
             const { data, error } = await supabase.functions.invoke("manage-ad-rules", {
-                body: { action: "CREATE", ruleData, accountId: selectedAccountId, workspaceId },
+                body: { action: "CREATE", ruleData, accountId: selectedAccountId, accessToken, workspaceId },
             });
-            if (error) throw new Error(await getEdgeErrorMessage(error, error.message));
+            if (error) throw error;
             setRules((prev) => [data.rule, ...prev]);
             setIsDialogOpen(false);
             setNewRule({ ...newRule, name: "", description: "", condition_value: "", action_value: "" });
@@ -641,7 +679,7 @@ const AutomationsInner = () => {
                             </DialogFooter>
                         </DialogContent>
                     </Dialog>
-                    <Button variant="outline" size="icon" className="w-full sm:w-10 order-2 sm:order-1 h-10 px-0" onClick={() => syncFromMeta().then(() => loadRules())} disabled={isSyncing || !selectedAccountId} title={t('automations_tab.sync_tooltip', 'Sincronizar com Meta')}>
+                    <Button variant="outline" size="icon" className="w-full sm:w-10 order-2 sm:order-1 h-10 px-0" onClick={() => syncFromMeta().then(() => loadRules())} disabled={isSyncing || !accessToken} title={t('automations_tab.sync_tooltip', 'Sincronizar com Meta')}>
                         <RefreshCw className={`w-4 h-4 ${isSyncing ? 'animate-spin' : ''}`} />
                     </Button>
                 </div>

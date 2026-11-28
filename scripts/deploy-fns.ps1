@@ -4,7 +4,7 @@
 # As demais com verify_jwt=true (default do CLI). NUNCA muda o verify_jwt vigente.
 
 $NoJwt = @(
-  'shopify-auth-start','shopify-oauth-callback','fb-oauth-callback',
+  'shopify-auth-start','shopify-oauth-callback','list-ad-accounts','fb-oauth-callback',
   'invite-team-member','cartpanda-list-orders','delete-team-member','send-whatsapp',
   'receive-external-lead','import-existing-leads','diagnose-whatsapp','setup-lead-trigger',
   'google-oauth-callback','google-drive','google-calendar','gemini-ai','shopify-bulk-update',
@@ -25,10 +25,10 @@ $REMAINING = @(
   'cartpanda-list-orders','clarity-proxy','claude-ai','client-credentials','client-upload',
   'crm-generate-greeting','delete-team-member','diagnose-whatsapp','drive-oauth-callback',
   'dw-daily-sync','fetch-ad-comments','fetch-meta-data','gemini-ai','gemini-image-gen',
-  'generate-insights','get-ad-identities','get-ad-preview','get-campaign-history',
-  'get-catalog-products','get-product-catalogs',
+  'generate-insights','get-ad-identities','get-ad-insights','get-ad-preview','get-campaign-history',
+  'get-catalog-products','get-fb-token','get-meta-hierarchy','get-product-catalogs',
   'get-shared-dashboard','get-video-source','google-calendar','google-drive','google-oauth-callback',
-  'import-existing-leads','invite-team-member','lads-brain','list-leadgen-forms',
+  'import-existing-leads','invite-team-member','lads-brain','list-ad-accounts','list-leadgen-forms',
   'list-pixels','list-whatsapp-groups','manage-ad-rules','manage-client-goal','manage-custom-audiences',
   'manage-meta-assets','mcp-meta-proxy','mcp-shopify-proxy','notify-task-assigned','notify-task-completed',
   'paperclip-dispatcher','paperclip-inbound','reply-to-comment','report-metrics','scan-ad-comments',
@@ -44,19 +44,9 @@ $CRITICAL = @(
   'send-meeting-reminders','fb-oauth-callback'
 )
 
-# Meta multi-BM (branch feat/multi-bm-meta): funcoes novas, todas COM verify_jwt.
-# O fb-oauth-callback continua em $NoJwt (quem chama e o Facebook, sem JWT).
-$META_JWT = @('meta-oauth-start','meta-connections','meta-client-accounts','meta-client-insights')
-
-foreach ($fn in $META_JWT) {
-  if ($NoJwt -contains $fn) { throw "Erro: $fn precisa de JWT e nao pode estar em NoJwt." }
-}
-if (-not ($NoJwt -contains 'fb-oauth-callback')) { throw "Erro: fb-oauth-callback precisa continuar sem JWT." }
-
 $targets = $args
 if ($args.Count -eq 1 -and $args[0] -eq 'REMAINING') { $targets = $REMAINING }
-if ($args.Count -eq 1 -and $args[0] -eq 'META') { $targets = $META_JWT + @('fb-oauth-callback') }
-if ($args.Count -eq 1 -and $args[0] -eq 'ALL') { $targets = $CRITICAL + $REMAINING + $META_JWT }
+if ($args.Count -eq 1 -and $args[0] -eq 'ALL') { $targets = $CRITICAL + $REMAINING }
 
 $results = @()
 foreach ($fn in $targets) {

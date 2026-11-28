@@ -12,9 +12,30 @@ import { useToast } from '@/hooks/use-toast';
 import { useChat } from '@/contexts/ChatContext';
 import { AccountGovernanceForm } from "@/components/AccountGovernanceForm";
 import { useTranslation } from 'react-i18next';
-import { useAdIdentities } from '@/hooks/useAdIdentities';
-import { useAdPixels } from '@/hooks/useAdPixels';
-import { useLeadgenForms } from '@/hooks/useLeadgenForms';
+
+interface PageOption {
+    id: string;
+    name: string;
+    picture?: string;
+}
+
+interface PixelOption {
+    id: string;
+    name: string;
+    is_active?: boolean;
+}
+
+interface InstagramOption {
+    id: string;
+    name: string;
+    picture?: string;
+}
+
+interface FormOption {
+    id: string;
+    name: string;
+    status?: 'ACTIVE' | 'ARCHIVED' | 'DELETED';
+}
 
 type AccountType = 'ecom' | 'leads' | 'infoproduto';
 
@@ -36,6 +57,12 @@ export function AccountSettingsModal({ open, onOpenChange, accountId }: AccountS
     const [isSaving, setIsSaving] = useState(false);
     const [activeTab, setActiveTab] = useState("general");
 
+    // Options fetched from Meta API
+    const [pages, setPages] = useState<PageOption[]>([]);
+    const [pixels, setPixels] = useState<PixelOption[]>([]);
+    const [instagrams, setInstagrams] = useState<InstagramOption[]>([]);
+    const [forms, setForms] = useState<FormOption[]>([]);
+
     // Selected defaults
     const [accountType, setAccountType] = useState<AccountType>('ecom');
     const [defaultPageId, setDefaultPageId] = useState<string>('');
@@ -44,39 +71,118 @@ export function AccountSettingsModal({ open, onOpenChange, accountId }: AccountS
     const [defaultFormId, setDefaultFormId] = useState<string>('');
     const [defaultDomain, setDefaultDomain] = useState<string>('');
 
-    // Páginas, Instagram, pixels e formulários vêm das edges: o token Meta é
-    // resolvido no servidor pela conta e nunca passa pelo navegador.
-    // Só busca com o modal aberto.
-    const optionsAccountId = open && effectiveAccountId ? effectiveAccountId : undefined;
-    const { pages, instagramAccounts: instagrams, isLoading: isLoadingIdentities, error: identitiesError } = useAdIdentities(optionsAccountId);
-    const { pixels, isLoading: isLoadingPixels, error: pixelsError } = useAdPixels(optionsAccountId);
-    // Formulário de lead pertence à página: lista só os da página padrão escolhida.
-    const formsPageId = optionsAccountId && accountType === 'leads' && defaultPageId ? defaultPageId : undefined;
-    const { forms: pageForms } = useLeadgenForms({ pageId: formsPageId, accountId: optionsAccountId });
-    const forms = formsPageId ? pageForms : [];
-    const isLoadingOptions = isLoading || isLoadingIdentities || isLoadingPixels;
-
     useEffect(() => {
         if (open && effectiveAccountId) {
-            fetchSettings();
+            fetchOptionsAndSettings();
         }
     }, [open, effectiveAccountId]);
 
-    useEffect(() => {
-        const optionsError = identitiesError || pixelsError;
-        if (!optionsError) return;
-        toast({
-            title: t('settings.errors.fetch_error', 'Error loading settings'),
-            description: optionsError,
-            variant: 'destructive'
-        });
-    }, [identitiesError, pixelsError, t, toast]);
-
-    const fetchSettings = async () => {
+    const fetchOptionsAndSettings = async () => {
         if (!effectiveAccountId) return;
 
         setIsLoading(true);
         try {
+            // Get access token
+            const { data: accountData } = await supabase
+                .from('ad_accounts')
+                .select('access_token')
+                .eq('id', effectiveAccountId)
+                .single();
+
+            if (!accountData?.access_token) {
+                throw new Error(t('common.toasts.token_not_found', 'Access token not found.'));
+            }
+
+            const token = accountData.access_token;
+            const apiAccountId = effectiveAccountId.startsWith('act_') ? effectiveAccountId : `act_${effectiveAccountId}`;
+
+            // Fetch Pages with picture
+            const pagesRes = await fetch(
+                `https://graph.facebook.com/v24.0/${apiAccountId}/promote_pages?fields=id,name,picture{url}&access_token=${token}`
+            );
+            const pagesData = pagesRes.ok ? await pagesRes.json() : { data: [] };
+            const fetchedPages = pagesData.data?.map((p: any) => ({
+                id: p.id,
+                name: p.name,
+                picture: p.picture?.data?.url
+            })) || [];
+            setPages(fetchedPages);
+
+            // Fetch Pixels with status
+            const pixelsRes = await fetch(
+                `https://graph.facebook.com/v24.0/${apiAccountId}/adspixels?fields=id,name,is_unavailable&access_token=${token}`
+            );
+            const pixelsData = pixelsRes.ok ? await pixelsRes.json() : { data: [] };
+            setPixels(pixelsData.data?.map((p: any) => ({
+                id: p.id,
+                name: p.name,
+                is_active: !p.is_unavailable
+            })) || []);
+
+            // Fetch Instagram accounts (from pages)
+            let fetchedInstagrams: InstagramOption[] = [];
+            for (const page of fetchedPages.slice(0, 3)) {
+                try {
+                    const igRes = await fetch(
+                        `https://graph.facebook.com/v24.0/${page.id}?fields=instagram_business_account{id,username,profile_picture_url}&access_token=${token}`
+                    );
+                    const igData = igRes.ok ? await igRes.json() : null;
+                    if (igData?.instagram_business_account) {
+                        fetchedInstagrams.push({
+                            id: igData.instagram_business_account.id,
+                            name: igData.instagram_business_account.username || page.name,
+                            picture: igData.instagram_business_account.profile_picture_url
+                        });
+                    }
+                } catch (e) {
+                    console.warn('Error fetching IG:', e);
+                }
+            }
+            setInstagrams(fetchedInstagrams);
+
+            // Fetch Lead Forms from ALL pages (not just first 3)
+            let fetchedForms: FormOption[] = [];
+            console.log(`[AccountSettings] Fetching lead forms from ${fetchedPages.length} pages...`);
+
+            for (const page of fetchedPages) {
+                try {
+                    console.log(`[AccountSettings] Fetching forms from page: ${page.name} (${page.id})`);
+                    const formsRes = await fetch(
+                        `https://graph.facebook.com/v24.0/${page.id}/leadgen_forms?fields=id,name,status&access_token=${token}`
+                    );
+
+                    if (!formsRes.ok) {
+                        const errorData = await formsRes.json();
+                        console.warn(`[AccountSettings] Forms API error for page ${page.name}:`, errorData.error?.message || 'Unknown error');
+                        continue;
+                    }
+
+                    const formsData = await formsRes.json();
+
+                    if (formsData.error) {
+                        console.warn(`[AccountSettings] Forms error for page ${page.name}:`, formsData.error.message);
+                        continue;
+                    }
+
+                    if (formsData.data && formsData.data.length > 0) {
+                        const pageForms = formsData.data
+                            .filter((f: any) => f.status !== 'DELETED') // Exclude deleted forms
+                            .map((f: any) => ({
+                                id: f.id,
+                                name: f.name,
+                                status: f.status
+                            }));
+                        console.log(`[AccountSettings] Found ${pageForms.length} forms in page ${page.name}`);
+                        fetchedForms = fetchedForms.concat(pageForms);
+                    }
+                } catch (e) {
+                    console.warn(`[AccountSettings] Error fetching forms from page ${page.name}:`, e);
+                }
+            }
+
+            console.log(`[AccountSettings] Total lead forms found: ${fetchedForms.length}`);
+            setForms(fetchedForms);
+
             // Fetch existing settings from DB
             const { data: settings } = await (supabase as any)
                 .from('account_settings')
@@ -94,7 +200,7 @@ export function AccountSettingsModal({ open, onOpenChange, accountId }: AccountS
             }
 
         } catch (error: any) {
-            console.error('Erro ao carregar configurações:', error);
+            console.error('Erro ao carregar opções:', error);
             toast({
                 title: t('settings.errors.fetch_error', 'Error loading settings'),
                 description: error.message,
@@ -193,7 +299,7 @@ export function AccountSettingsModal({ open, onOpenChange, accountId }: AccountS
                     </TabsList>
 
                     <TabsContent value="general" className="space-y-5 py-2">
-                        {isLoadingOptions ? (
+                        {isLoading ? (
                             <div className="flex items-center justify-center py-12">
                                 <Loader2 className="h-8 w-8 animate-spin text-primary" />
                                 <span className="ml-2 text-muted-foreground">{t('common.loading_options', 'Loading options...')}</span>
@@ -229,7 +335,7 @@ export function AccountSettingsModal({ open, onOpenChange, accountId }: AccountS
                                             <Globe className="h-3 w-3" />
                                             {t('common.page', 'Page')}
                                         </Label>
-                                        <Select value={defaultPageId} onValueChange={(pageId) => { setDefaultPageId(pageId); setDefaultFormId(''); }}>
+                                        <Select value={defaultPageId} onValueChange={setDefaultPageId}>
                                             <SelectTrigger className="rounded-none h-10">
                                                 <SelectValue placeholder={t('common.select', 'Select...')} />
                                             </SelectTrigger>
@@ -237,8 +343,8 @@ export function AccountSettingsModal({ open, onOpenChange, accountId }: AccountS
                                                 {pages.map(page => (
                                                     <SelectItem key={page.id} value={page.id}>
                                                         <div className="flex items-center gap-2">
-                                                            {page.picture_url ? (
-                                                                <img src={page.picture_url} alt="" className="w-5 h-5 rounded-full" />
+                                                            {page.picture ? (
+                                                                <img src={page.picture} alt="" className="w-5 h-5 rounded-full" />
                                                             ) : (
                                                                 <div className="w-5 h-5 rounded-full bg-blue-100 flex items-center justify-center">
                                                                     <Globe className="h-3 w-3 text-blue-500" />
@@ -266,8 +372,8 @@ export function AccountSettingsModal({ open, onOpenChange, accountId }: AccountS
                                                 {instagrams.map(ig => (
                                                     <SelectItem key={ig.id} value={ig.id}>
                                                         <div className="flex items-center gap-2">
-                                                            {ig.picture_url ? (
-                                                                <img src={ig.picture_url} alt="" className="w-5 h-5 rounded-full" />
+                                                            {ig.picture ? (
+                                                                <img src={ig.picture} alt="" className="w-5 h-5 rounded-full" />
                                                             ) : (
                                                                 <div className="w-5 h-5 rounded-full bg-gradient-to-tr from-yellow-400 via-pink-500 to-purple-500 flex items-center justify-center">
                                                                     <Instagram className="h-3 w-3 text-white" />
@@ -294,7 +400,10 @@ export function AccountSettingsModal({ open, onOpenChange, accountId }: AccountS
                                             <SelectContent>
                                                 {pixels.map(pixel => (
                                                     <SelectItem key={pixel.id} value={pixel.id}>
-                                                        <span className="truncate max-w-[140px]">{pixel.name}</span>
+                                                        <div className="flex items-center gap-2">
+                                                            <div className={`w-2 h-2 rounded-full ${pixel.is_active !== false ? 'bg-green-500' : 'bg-red-500'}`} />
+                                                            <span className="truncate max-w-[140px]">{pixel.name}</span>
+                                                        </div>
                                                     </SelectItem>
                                                 ))}
                                             </SelectContent>
@@ -369,7 +478,7 @@ export function AccountSettingsModal({ open, onOpenChange, accountId }: AccountS
                             </div>
                         )}
                         <div className="flex justify-end pt-4 mt-4 border-t">
-                            <Button onClick={handleSave} disabled={isLoadingOptions || isSaving} className="w-full sm:w-auto rounded-none h-11 px-8">
+                            <Button onClick={handleSave} disabled={isLoading || isSaving} className="w-full sm:w-auto rounded-none h-11 px-8">
                                 {isSaving ? (
                                     <>
                                         <Loader2 className="mr-2 h-4 w-4 animate-spin" />

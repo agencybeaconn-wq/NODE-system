@@ -1,536 +1,366 @@
-// Sincroniza campanhas e métricas diárias da Meta POR LOJA (agency_clients).
-//
-// - Quem chama: agência logada (JWT; só lojas do próprio workspace) ou chamada
-//   interna (service role ou X-Internal-Auth; cron/outra edge; pode filtrar por
-//   workspace_id).
-// - Cada loja usa TODAS as contas de selected_ad_accounts, cada conta com o token
-//   do perfil dono dela (getAccountToken). Conta sem perfil entra em `skipped`
-//   com o motivo e não derruba a leitura das outras.
-// - Grava campaigns (upsert por id), insights por campanha/dia (em BRL) e
-//   client_daily_metrics por (client_id, date) SÓ no intervalo sincronizado,
-//   com zero nos dias sem gasto. Nunca apaga o histórico.
-// - Se QUALQUER conta da loja não foi lida (sem perfil, sem permissão, token
-//   revogado, limite, rede), a loja não é regravada: a soma ficaria menor que a
-//   real e apagaria os números certos já gravados. O motivo volta em `stores`.
-//
-// Body: { client_id?, account_id?, workspace_id?, days? (1-90), date_preset? }
-// (aceita os nomes antigos accountId e datePreset; campos de token são ignorados).
+import { instrument } from "../_shared/logger.ts";
+import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
 
-import { instrument } from '../_shared/logger.ts'
-import { z } from 'https://esm.sh/zod@3.25.76'
-import type { SupabaseClient } from 'https://esm.sh/@supabase/supabase-js@2'
-import {
-  HttpError,
-  MetaGraphError,
-  createAdminClient,
-  errorResponse,
-  getAccountToken,
-  graphPaged,
-  handleCors,
-  isInternalRequest,
-  jsonResponse,
-  metaZ,
-  normalizeActId,
-  parseBody,
-  requireAgency,
-} from '../_shared/meta.ts'
-import {
-  addDays,
-  addTotals,
-  dateList,
-  emptyTotals,
-  mapPool,
-  rowTotals,
-  todayInBrazil,
-  type CampaignInsightRow,
-  type MetricTotals,
-} from '../_shared/meta-metrics.ts'
-
-const FN = 'sync-meta-campaigns'
-const presetZ = z.enum(['today', 'yesterday', 'last_7d', 'last_14d', 'last_30d', 'this_month', 'last_month'])
-
-const bodySchema = z.object({
-  client_id: metaZ.uuid.optional(),
-  account_id: metaZ.actId.optional(),
-  accountId: metaZ.actId.optional(),
-  // null vale como ausente (front sem workspace resolvido ainda).
-  workspace_id: metaZ.uuid.nullish(),
-  days: z.number().int().min(1, 'days mínimo 1.').max(90, 'days máximo 90.').optional(),
-  date_preset: presetZ.optional(),
-  datePreset: presetZ.optional(),
-})
-
-type Preset = z.infer<typeof presetZ>
-
-interface Range {
-  since: string
-  until: string
+const corsHeaders = {
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
 }
 
-interface Store {
-  id: string
-  name: string | null
-  workspaceId: string
-  accounts: string[]
-  cartpanda_status: string | null
-  cartpanda_store_slug: string | null
-  cartpanda_bearer_token: string | null
-}
-
-interface AccountResult {
-  workspaceId: string
-  account: string
-  status: 'synced' | 'skipped' | 'error'
-  reason: string | null
-  currency: string | null
-  campaigns: number
-  /** Linhas por campanha/dia na moeda da conta; convertidas para BRL só na gravação. */
-  insightRows: { campaignId: string; date: string; m: MetricTotals }[]
-  daily: Map<string, MetricTotals>
-}
-
-/** Intervalo em datas de São Paulo. Presets seguem a semântica da Meta (last_Nd não inclui hoje). */
-function resolveRange(days?: number, preset?: Preset): Range {
-  const t = todayInBrazil()
-  if (preset) {
-    switch (preset) {
-      case 'today': return { since: t, until: t }
-      case 'yesterday': return { since: addDays(t, -1), until: addDays(t, -1) }
-      case 'last_7d': return { since: addDays(t, -7), until: addDays(t, -1) }
-      case 'last_14d': return { since: addDays(t, -14), until: addDays(t, -1) }
-      case 'last_30d': return { since: addDays(t, -30), until: addDays(t, -1) }
-      case 'this_month': return { since: `${t.slice(0, 7)}-01`, until: t }
-      case 'last_month': {
-        const lastOfPrev = addDays(`${t.slice(0, 7)}-01`, -1)
-        return { since: `${lastOfPrev.slice(0, 7)}-01`, until: lastOfPrev }
-      }
+// @ts-ignore
+Deno.serve(instrument("sync-meta-campaigns", async (req: Request) => {
+    if (req.method === 'OPTIONS') {
+        return new Response('ok', { headers: corsHeaders })
     }
-  }
-  const n = days ?? 30
-  return { since: addDays(t, -(n - 1)), until: t }
-}
 
-function normalizeList(raw: string[] | null): string[] {
-  const out: string[] = []
-  for (const r of raw ?? []) {
     try {
-      const act = normalizeActId(r)
-      if (!out.includes(act)) out.push(act)
-    } catch { /* id inválido em selected_ad_accounts: ignorado */ }
-  }
-  return out
-}
+        const supabase = createClient(
+            // @ts-ignore
+            Deno.env.get('SUPABASE_URL') ?? '',
+            // @ts-ignore
+            Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? ''
+        )
 
-async function loadStores(
-  admin: SupabaseClient,
-  workspaceId: string | null,
-  clientId: string | undefined,
-  accountId: string | undefined,
-): Promise<Store[]> {
-  let q = admin
-    .from('agency_clients')
-    .select('id, name, workspace_id, selected_ad_accounts, cartpanda_status, cartpanda_store_slug, cartpanda_bearer_token')
-    .not('workspace_id', 'is', null)
-  if (workspaceId) q = q.eq('workspace_id', workspaceId)
-  if (clientId) q = q.eq('id', clientId)
-  const { data, error } = await q
-  if (error) {
-    console.error(`[${FN}] falha ao ler lojas:`, error.message)
-    throw new HttpError(500, 'Não foi possível ler as lojas.')
-  }
-  if (clientId && !data?.length) throw new HttpError(404, 'Loja não encontrada.')
+        const body = await req.json().catch(() => ({}))
+        const { accountId, force, days, datePreset, workspace_id } = body
 
-  let stores: Store[] = ((data ?? []) as {
-    id: string; name: string | null; workspace_id: string; selected_ad_accounts: string[] | null
-    cartpanda_status: string | null; cartpanda_store_slug: string | null; cartpanda_bearer_token: string | null
-  }[]).map((c) => ({
-    id: c.id,
-    name: c.name,
-    workspaceId: c.workspace_id,
-    accounts: normalizeList(c.selected_ad_accounts),
-    cartpanda_status: c.cartpanda_status,
-    cartpanda_store_slug: c.cartpanda_store_slug,
-    cartpanda_bearer_token: c.cartpanda_bearer_token,
-  })).filter((s) => s.accounts.length > 0)
+        console.log('🔄 [SYNC] Iniciando sincronização...')
 
-  // A conta pedida só escolhe as lojas; cada loja continua somando todas as
-  // contas dela, senão a soma gravada ficaria só com uma conta.
-  if (accountId) {
-    stores = stores.filter((s) => s.accounts.includes(accountId))
-    if (!stores.length) throw new HttpError(404, `A conta ${accountId} não está vinculada a nenhuma loja deste escopo.`)
-  }
-  return stores
-}
+        // 1. Get access token from fb_connections table
+        let connections: any[] = [];
 
-/** Erro que não se resolve tentando de novo (perfil, permissão): a conta fica de fora. */
-function isConfigError(err: unknown): boolean {
-  return err instanceof HttpError && (err.status === 404 || err.status === 409 || err.status === 403)
-}
+        if (workspace_id) {
+            const { data } = await supabase
+                .from('fb_connections')
+                .select('id, access_token, name, workspace_id')
+                .eq('status', 'connected')
+                .eq('workspace_id', workspace_id)
+                .not('access_token', 'is', null);
+            connections = data || [];
+        }
 
-/**
- * Token recusado pela Meta (190/102): marca o perfil para reautorizar. Assim o
- * banner de reconexão aparece e o próximo refresh de outro perfil que enxergue
- * a conta assume ela (syncConnectionAccounts só mantém perfil ativo).
- */
-async function markReauth(admin: SupabaseClient, connectionId: string): Promise<void> {
-  const { error } = await admin
-    .from('fb_connections')
-    .update({ status: 'reauth_required' })
-    .eq('id', connectionId)
-    .eq('status', 'connected')
-  if (error) console.error(`[${FN}] falha ao marcar perfil para reautorizar:`, error.message)
-}
+        if (connections.length === 0) {
+            const { data } = await supabase
+                .from('fb_connections')
+                .select('id, access_token, name, workspace_id')
+                .eq('status', 'connected')
+                .is('workspace_id', null)
+                .not('access_token', 'is', null)
+                .order('created_at', { ascending: false });
+            connections = data || [];
+        }
 
-async function syncAccount(admin: SupabaseClient, workspaceId: string, account: string, range: Range): Promise<AccountResult> {
-  const result: AccountResult = {
-    workspaceId, account, status: 'synced', reason: null, currency: null, campaigns: 0, insightRows: [], daily: new Map(),
-  }
+        if (connections.length === 0) {
+            const { data } = await supabase
+                .from('fb_connections')
+                .select('id, access_token, name, workspace_id')
+                .eq('status', 'connected')
+                .not('access_token', 'is', null)
+                .order('created_at', { ascending: false })
+                .limit(1);
+            connections = data || [];
+        }
 
-  let token: string
-  let connectionId: string
-  try {
-    const resolved = await getAccountToken(admin, workspaceId, account)
-    token = resolved.token
-    connectionId = resolved.connectionId
-  } catch (err) {
-    result.status = isConfigError(err) ? 'skipped' : 'error'
-    result.reason = err instanceof HttpError ? err.message : 'Não foi possível resolver o perfil da conta.'
-    return result
-  }
+        if (connections.length === 0) {
+            return new Response(
+                JSON.stringify({ message: 'No active Meta connections found' }),
+                { headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+            )
+        }
 
-  try {
-    const now = new Date().toISOString()
+        const accessToken = connections[0].access_token
+        console.log(`✅ [SYNC] Token encontrado (${connections[0].name})`)
 
-    const camps = await graphPaged<{ id: string; name?: string; objective?: string; status?: string }>(
-      token,
-      `${account}/campaigns`,
-      {
-        fields: 'id,name,objective,status',
-        filtering: JSON.stringify([{ field: 'effective_status', operator: 'IN', value: ['ACTIVE', 'PAUSED'] }]),
-        limit: 200,
-      },
-      { maxPages: 25 },
-    )
-    // Campanha que não entra em `campaigns` some do painel (os insights são
-    // ligados à loja por essa tabela). Lista incompleta = conta não sincronizada.
-    if (camps.truncated) {
-      result.status = 'error'
-      result.reason = 'A conta tem mais de 5.000 campanhas ativas ou pausadas; a lista veio incompleta e a conta não foi sincronizada.'
-      return result
+        // 2. Get ad accounts to sync
+        let adAccountIds: string[] = []
+
+        if (accountId) {
+            adAccountIds = [accountId.startsWith('act_') ? accountId : `act_${accountId}`]
+        } else {
+            const accountsUrl = `https://graph.facebook.com/v21.0/me/adaccounts?fields=id,name,account_status&access_token=${accessToken}&limit=50`
+            const accountsResp = await fetch(accountsUrl)
+            const accountsData = await accountsResp.json()
+
+            if (accountsData.error) {
+                throw new Error(`Meta API Error: ${accountsData.error.message}`)
+            }
+
+            adAccountIds = (accountsData.data || [])
+                .filter((acc: any) => acc.account_status === 1)
+                .map((acc: any) => acc.id)
+
+            console.log(`📊 [SYNC] ${adAccountIds.length} contas ativas encontradas`)
+        }
+
+        if (adAccountIds.length === 0) {
+            return new Response(
+                JSON.stringify({ message: 'No active ad accounts to sync' }),
+                { headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+            )
+        }
+
+        // 3. Load ALL clients with their selected_ad_accounts for quick lookup
+        const { data: allClients } = await supabase
+            .from('agency_clients')
+            .select('id, selected_ad_accounts, cartpanda_store_slug, cartpanda_bearer_token, cartpanda_status')
+            .not('selected_ad_accounts', 'is', null);
+
+        // Build reverse map: accountId (without act_) → clientId
+        const accountToClientMap: Record<string, string> = {};
+        for (const client of (allClients || [])) {
+            const accounts: string[] = client.selected_ad_accounts || [];
+            for (const acc of accounts) {
+                // Normalize: strip act_ prefix to match
+                const normalized = acc.replace('act_', '');
+                accountToClientMap[normalized] = client.id;
+            }
+        }
+        console.log(`🗺️ [SYNC] Mapa de contas: ${Object.keys(accountToClientMap).length} contas mapeadas para ${(allClients || []).length} clientes`)
+
+        const clientDailyMap: Record<string, Record<string, any>> = {};
+        const results: any[] = []
+
+        const insightDatePreset = datePreset || (
+            days === 1 ? 'today' :
+                days === 7 ? 'last_7d' :
+                    'last_30d'
+        );
+
+        const getConversionActionTypes = (objective: string) => {
+            const normalized = (objective || '').toUpperCase()
+            if (normalized.includes('SALE') || normalized.includes('PURCHASE')) {
+                return ['offsite_conversion.fb_pixel_purchase', 'purchase', 'omni_purchase']
+            }
+            if (normalized.includes('LEAD')) {
+                return ['lead', 'onsite_lead', 'leadgen_grouped']
+            }
+            return ['offsite_conversion.fb_pixel_purchase', 'purchase', 'lead', 'onsite_lead']
+        }
+
+        // 4. For each ad account: fetch campaigns + insights
+        for (const actId of adAccountIds) {
+            try {
+                console.log(`\n📁 [SYNC] Processando conta: ${actId}`)
+                const cleanActId = actId.replace('act_', '');
+                const clientId = accountToClientMap[cleanActId] || null;
+
+                if (!clientId) {
+                    console.log(`⚠️ [SYNC] Conta ${actId} sem cliente vinculado — pulando`)
+                    results.push({ account: actId, status: 'skipped', reason: 'no client linked' })
+                    continue;
+                }
+
+                // 4.1 Fetch campaigns
+                const campaignsUrl = `https://graph.facebook.com/v21.0/${actId}/campaigns?fields=id,name,objective,status&filtering=[{"field":"effective_status","operator":"IN","value":["ACTIVE","PAUSED"]}]&access_token=${accessToken}&limit=100`
+                const campaignsData = await (await fetch(campaignsUrl)).json()
+
+                if (campaignsData.error) {
+                    results.push({ account: actId, status: 'error', error: campaignsData.error.message })
+                    continue
+                }
+
+                const campaigns = campaignsData.data || []
+                const campaignObjectiveMap: Record<string, string> = {}
+                for (const c of campaigns) {
+                    campaignObjectiveMap[c.id] = c.objective;
+                    // lightweight upsert campaign
+                    await supabase.from('campaigns').upsert({
+                        id: c.id, account_id: actId, name: c.name,
+                        objective: c.objective, status: c.status,
+                        last_updated_at: new Date().toISOString()
+                    }, { onConflict: 'id' })
+                }
+
+                // 4.2 Fetch insights (daily breakdown for 30 days)
+                const insightsUrl = `https://graph.facebook.com/v21.0/${actId}/insights?level=campaign&fields=campaign_id,spend,impressions,clicks,reach,actions,action_values,date_start,date_stop&time_increment=1&date_preset=${insightDatePreset}&access_token=${accessToken}&limit=500`
+                const insightsData = await (await fetch(insightsUrl)).json()
+
+                if (insightsData.error) {
+                    results.push({ account: actId, status: 'partial', error: insightsData.error.message })
+                    continue
+                }
+
+                const insights = insightsData.data || []
+
+                // 4.3 Process insights into clientDailyMap (collect, not write yet)
+                for (const row of insights) {
+                    const campaignObjective = campaignObjectiveMap[row.campaign_id] || 'UNKNOWN'
+                    const actionTypes = getConversionActionTypes(campaignObjective)
+
+                    // Revenue: find() = first matching action_value (avoids double-counting)
+                    let revenue = 0
+                    if (row.action_values && Array.isArray(row.action_values)) {
+                        const pv = row.action_values.find((av: any) => actionTypes.includes(av.action_type))
+                        if (pv) revenue = parseFloat(pv.value) || 0
+                    }
+
+                    // Conversions: find() = take only primary action type (avoid 3x inflation)
+                    let conversions = 0
+                    if (row.actions && Array.isArray(row.actions)) {
+                        const pa = row.actions.find((a: any) => actionTypes.includes(a.action_type))
+                        if (pa) conversions = parseInt(pa.value) || 0
+                    }
+
+                    const spend = parseFloat(row.spend || '0')
+                    const date = row.date_start;
+
+                    if (!clientDailyMap[clientId]) clientDailyMap[clientId] = {};
+                    if (!clientDailyMap[clientId][date]) {
+                        clientDailyMap[clientId][date] = {
+                            spend: 0, impressions: 0, clicks: 0, reach: 0,
+                            revenue: 0, orders: 0,
+                            sessions: 0, add_to_cart: 0, checkouts_initiated: 0
+                        };
+                    }
+                    const target = clientDailyMap[clientId][date];
+                    target.spend += spend;
+                    target.impressions += parseInt(row.impressions || '0');
+                    target.clicks += parseInt(row.clicks || '0');
+                    target.reach += parseInt(row.reach || '0');
+                    target.revenue += revenue;
+                    target.orders += conversions;
+
+                    // Extract funnel actions
+                    if (row.actions && Array.isArray(row.actions)) {
+                        for (const act of row.actions) {
+                            if (act.action_type === 'landing_page_view') {
+                                target.sessions += parseInt(act.value) || 0;
+                            } else if (act.action_type === 'add_to_cart') {
+                                target.add_to_cart += parseInt(act.value) || 0;
+                            } else if (act.action_type === 'initiate_checkout') {
+                                target.checkouts_initiated += parseInt(act.value) || 0;
+                            }
+                        }
+                    }
+                }
+
+                console.log(`✅ [SYNC] Conta ${actId}: ${campaigns.length} campanhas, ${insights.length} insights → cliente ${clientId}`)
+                results.push({ account: actId, status: 'synced', campaigns_count: campaigns.length, insights_count: insights.length, client_id: clientId })
+
+            } catch (err: any) {
+                console.error(`❌ [SYNC] Erro conta ${actId}:`, err)
+                results.push({ account: actId, status: 'error', error: err.message })
+            }
+        }
+
+        // 5. Write aggregated data per client — BULK inserts instead of row-by-row
+        for (const [clientId, dailyData] of Object.entries(clientDailyMap)) {
+            try {
+                const dates = Object.keys(dailyData).sort();
+                if (dates.length === 0) continue;
+
+                const minDate = dates[0];
+                const maxDate = dates[dates.length - 1];
+
+                console.log(`\n🎯 [SYNC] Escrevendo métricas para cliente: ${clientId} (${dates.length} dias)`);
+
+                // Delete ALL old rows for this client (clears any inflated data from old syncs)
+                await supabase
+                    .from('client_daily_metrics')
+                    .delete()
+                    .eq('client_id', clientId);
+
+                // Bulk insert all rows at once (much faster than row-by-row)
+                const rows = Object.entries(dailyData).map(([date, metrics]: [string, any]) => ({
+                    client_id: clientId,
+                    date,
+                    spend: metrics.spend,
+                    impressions: metrics.impressions,
+                    clicks: metrics.clicks,
+                    reach: metrics.reach,
+                    revenue: metrics.revenue,
+                    orders: metrics.orders,
+                    sessions: metrics.sessions,
+                    add_to_cart: metrics.add_to_cart,
+                    checkouts_initiated: metrics.checkouts_initiated,
+                    updated_at: new Date().toISOString()
+                }));
+
+                const { error: bulkErr } = await supabase
+                    .from('client_daily_metrics')
+                    .insert(rows);
+
+                if (bulkErr) {
+                    console.error(`❌ [SYNC] Bulk insert error for ${clientId}:`, bulkErr.message);
+                    // Fallback: upsert row by row
+                    for (const row of rows) {
+                        await supabase.from('client_daily_metrics').upsert(row, { onConflict: 'client_id,date' });
+                    }
+                }
+
+                console.log(`✅ [SYNC] Meta data written for ${clientId} (${rows.length} rows)`);
+
+                // 5.1 CartPanda integration — only for connected clients
+                const clientRecord = (allClients || []).find((c: any) => c.id === clientId);
+                if (clientRecord?.cartpanda_status === 'connected' && clientRecord.cartpanda_store_slug && clientRecord.cartpanda_bearer_token) {
+                    try {
+                        console.log(`🛒 [SYNC] Buscando CartPanda para ${clientId}...`);
+                        const cpUrl = `https://accounts.cartpanda.com/api/${clientRecord.cartpanda_store_slug}/orders?page=1&limit=250&per_page=250`;
+                        const cpResp = await fetch(cpUrl, {
+                            headers: { 'Authorization': `Bearer ${clientRecord.cartpanda_bearer_token}`, 'Content-Type': 'application/json' }
+                        });
+
+                        if (cpResp.ok) {
+                            const cpJson = await cpResp.json();
+                            const allOrders = cpJson.orders || cpJson.data || [];
+                            const cpDaily: Record<string, { revenue: number; approved: number; total: number }> = {};
+
+                            for (const order of allOrders) {
+                                const orderDate = (order.created_at || order.confirmed_at || '').split('T')[0];
+                                if (!orderDate || orderDate < minDate || orderDate > maxDate) continue;
+                                if (!cpDaily[orderDate]) cpDaily[orderDate] = { revenue: 0, approved: 0, total: 0 };
+                                cpDaily[orderDate].total += 1;
+                                const status = (order.payment_status || order.financial_status || '').toLowerCase();
+                                if (status === 'approved' || status === 'paid' || status === 'captured') {
+                                    cpDaily[orderDate].approved += 1;
+                                    cpDaily[orderDate].revenue += parseFloat(order.total_price || order.total || '0');
+                                }
+                            }
+
+                            // Update existing rows with CartPanda data (don't overwrite Meta fields)
+                            for (const [date, m] of Object.entries(cpDaily)) {
+                                await supabase
+                                    .from('client_daily_metrics')
+                                    .update({
+                                        cartpanda_revenue: m.revenue,
+                                        cartpanda_orders: m.approved,
+                                        approved_transactions: m.approved,
+                                        transaction_count: m.total,
+                                        updated_at: new Date().toISOString()
+                                    })
+                                    .eq('client_id', clientId)
+                                    .eq('date', date);
+                            }
+                            console.log(`✅ [SYNC] CartPanda synced for ${clientId}: ${Object.keys(cpDaily).length} days`);
+                        }
+                    } catch (cpErr: any) {
+                        console.warn(`⚠️ [SYNC] CartPanda error for ${clientId}:`, cpErr.message);
+                    }
+                }
+
+            } catch (clientErr: any) {
+                console.error(`❌ [SYNC] Error writing client ${clientId}:`, clientErr.message);
+            }
+        }
+
+        console.log('\n✅ [SYNC] Sincronização concluída!')
+
+        return new Response(
+            JSON.stringify({
+                success: true,
+                results,
+                clients_synced: Object.keys(clientDailyMap).length,
+                accounts_checked: adAccountIds.length,
+                accounts_linked: results.filter(r => r.status === 'synced').length,
+                synced_at: new Date().toISOString()
+            }),
+            { headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+        )
+
+    } catch (error: any) {
+        console.error('❌ [SYNC] Erro fatal:', error)
+        return new Response(
+            JSON.stringify({ error: error.message }),
+            { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+        )
     }
-    const objectiveById = new Map<string, string | undefined>()
-    for (const c of camps.data) objectiveById.set(c.id, c.objective)
-    if (camps.data.length) {
-      const { error } = await admin.from('campaigns').upsert(
-        camps.data.map((c) => ({
-          id: c.id, account_id: account, name: c.name ?? null, objective: c.objective ?? null,
-          status: c.status ?? null, last_updated_at: now,
-        })),
-        { onConflict: 'id' },
-      )
-      if (error) console.error(`[${FN}] falha ao gravar campanhas da conta ${account}:`, error.message)
-    }
-    result.campaigns = camps.data.length
-
-    const ins = await graphPaged<CampaignInsightRow>(
-      token,
-      `${account}/insights`,
-      {
-        level: 'campaign',
-        fields: 'campaign_id,objective,spend,impressions,clicks,reach,actions,action_values,date_start,account_currency',
-        time_increment: 1,
-        time_range: JSON.stringify(range),
-        limit: 500,
-      },
-      { maxPages: 30 },
-    )
-    if (ins.truncated) {
-      result.status = 'error'
-      result.reason = 'A conta tem dados demais para o período; sincronize um período menor.'
-      return result
-    }
-
-    for (const row of ins.data) {
-      const date = (row.date_start || '').slice(0, 10)
-      if (!date || !row.campaign_id) continue
-      if (row.account_currency) result.currency = row.account_currency.toUpperCase()
-      const m = rowTotals(row, objectiveById.get(row.campaign_id))
-      const day = result.daily.get(date) ?? emptyTotals()
-      addTotals(day, m)
-      result.daily.set(date, day)
-      result.insightRows.push({ campaignId: row.campaign_id, date, m })
-    }
-  } catch (err) {
-    result.status = isConfigError(err) ? 'skipped' : 'error'
-    result.reason = err instanceof HttpError ? err.message : 'Falha ao ler os dados da Meta.'
-    if (!(err instanceof HttpError)) console.error(`[${FN}] erro inesperado na conta ${account}:`, (err as Error)?.message)
-    if (err instanceof MetaGraphError && err.fbtraceId) console.warn(`[${FN}] conta ${account}: fbtrace ${err.fbtraceId}`)
-    if (err instanceof MetaGraphError && err.isTokenError) await markReauth(admin, connectionId)
-    result.daily = new Map()
-    result.insightRows = []
-  }
-  return result
-}
-
-/** Cotação mais recente (até `until`) para BRL, por moeda. BRL sempre vale 1. */
-async function loadFxToBrl(admin: SupabaseClient, currencies: string[], until: string): Promise<Map<string, number>> {
-  const rates = new Map<string, number>([['BRL', 1]])
-  const others = [...new Set(currencies)].filter((c) => c !== 'BRL')
-  if (!others.length) return rates
-  const { data, error } = await admin
-    .from('fx_rates')
-    .select('currency, rate, date')
-    .in('currency', others)
-    .lte('date', until)
-    .order('date', { ascending: false })
-    .limit(400)
-  if (error) {
-    console.error(`[${FN}] falha ao ler fx_rates:`, error.message)
-    return rates
-  }
-  for (const r of (data ?? []) as { currency: string; rate: number | string }[]) {
-    const v = Number(r.rate)
-    if (!rates.has(r.currency) && Number.isFinite(v) && v > 0) rates.set(r.currency, v)
-  }
-  return rates
-}
-
-/**
- * Grava `insights` por campanha/dia SEMPRE em BRL: o painel soma essa tabela entre
- * contas de moedas diferentes e formata em BRL. Conta sem cotação não é gravada
- * (gravar na moeda dela misturaria moedas na soma) e o motivo volta na resposta.
- */
-async function writeInsights(admin: SupabaseClient, r: AccountResult, rates: Map<string, number>): Promise<string | null> {
-  if (r.status !== 'synced' || r.insightRows.length === 0) return null
-  const currency = r.currency ?? 'BRL'
-  const fx = rates.get(currency)
-  if (fx === undefined) return `Sem cotação de ${currency} para BRL: insights por campanha não gravados.`
-
-  const now = new Date().toISOString()
-  const rows = r.insightRows.map(({ campaignId, date, m }) => {
-    const spend = m.spend * fx
-    const revenue = m.conversionValue * fx
-    return {
-      entity_id: campaignId,
-      entity_type: 'CAMPAIGN',
-      date,
-      spend,
-      revenue,
-      impressions: m.impressions,
-      clicks: m.clicks,
-      conversions: m.conversions,
-      roas: spend > 0 ? revenue / spend : 0,
-      cpa: m.conversions > 0 ? spend / m.conversions : 0,
-      updated_at: now,
-    }
-  })
-  for (let i = 0; i < rows.length; i += 500) {
-    const { error } = await admin.from('insights').upsert(rows.slice(i, i + 500), { onConflict: 'entity_id,entity_type,date' })
-    if (error) {
-      console.error(`[${FN}] falha ao gravar insights da conta ${r.account}:`, error.message)
-      return 'Falha ao gravar os insights por campanha.'
-    }
-  }
-  return null
-}
-
-async function syncCartPanda(admin: SupabaseClient, store: Store, range: Range): Promise<void> {
-  if (store.cartpanda_status !== 'connected' || !store.cartpanda_store_slug || !store.cartpanda_bearer_token) return
-  try {
-    const url = `https://accounts.cartpanda.com/api/${encodeURIComponent(store.cartpanda_store_slug)}/orders?page=1&limit=250&per_page=250`
-    const res = await fetch(url, {
-      headers: { Authorization: `Bearer ${store.cartpanda_bearer_token}`, 'Content-Type': 'application/json' },
-      signal: AbortSignal.timeout(30_000),
-    })
-    if (!res.ok) {
-      console.warn(`[${FN}] CartPanda da loja ${store.id} respondeu ${res.status}`)
-      return
-    }
-    const json = await res.json()
-    const orders: Record<string, unknown>[] = json?.orders || json?.data || []
-    const byDate: Record<string, { revenue: number; approved: number; total: number }> = {}
-    for (const o of orders) {
-      const date = String(o.created_at || o.confirmed_at || '').split('T')[0]
-      if (!date || date < range.since || date > range.until) continue
-      const d = (byDate[date] ??= { revenue: 0, approved: 0, total: 0 })
-      d.total += 1
-      const status = String(o.payment_status || o.financial_status || '').toLowerCase()
-      if (status === 'approved' || status === 'paid' || status === 'captured') {
-        d.approved += 1
-        d.revenue += parseFloat(String(o.total_price || o.total || '0')) || 0
-      }
-    }
-    const now = new Date().toISOString()
-    for (const [date, m] of Object.entries(byDate)) {
-      await admin
-        .from('client_daily_metrics')
-        .update({
-          cartpanda_revenue: m.revenue,
-          cartpanda_orders: m.approved,
-          approved_transactions: m.approved,
-          transaction_count: m.total,
-          updated_at: now,
-        })
-        .eq('client_id', store.id)
-        .eq('date', date)
-    }
-  } catch (err) {
-    console.warn(`[${FN}] CartPanda da loja ${store.id} falhou:`, (err as Error)?.message)
-  }
-}
-
-interface StoreOutcome {
-  client_id: string
-  name: string | null
-  status: 'written' | 'not_written'
-  currency: string | null
-  accounts_used: string[]
-  reason: string | null
-}
-
-async function writeStore(
-  admin: SupabaseClient,
-  store: Store,
-  results: Map<string, AccountResult>,
-  range: Range,
-  rates: Map<string, number>,
-): Promise<StoreOutcome> {
-  const out: StoreOutcome = { client_id: store.id, name: store.name, status: 'not_written', currency: null, accounts_used: [], reason: null }
-  const mine = store.accounts.map((a) => results.get(`${store.workspaceId}|${a}`)!).filter(Boolean)
-
-  // Soma parcial nunca é gravada: conta pulada (sem perfil, sem permissão,
-  // token revogado) ou com erro deixaria o intervalo com números menores.
-  const fora = mine.filter((r) => r.status !== 'synced')
-  if (fora.length) {
-    out.reason = `Não regravada: ${fora.map((r) => `${r.account} (${r.reason ?? 'não lida'})`).join('; ')}. Os dados anteriores foram mantidos.`
-    return out
-  }
-
-  // Moedas diferentes não podem ser somadas direto: converte para BRL.
-  // Conta sem nenhuma linha no período não tem moeda nem valor a converter.
-  const currencies = [...new Set(mine.filter((r) => r.daily.size > 0).map((r) => r.currency ?? 'BRL'))]
-  if (currencies.length > 1) {
-    const missing = currencies.filter((c) => !rates.has(c))
-    if (missing.length) {
-      out.reason = `Contas em moedas diferentes e sem cotação para ${missing.join(', ')}. Os dados anteriores foram mantidos.`
-      return out
-    }
-    out.currency = 'BRL'
-  } else {
-    out.currency = currencies[0] ?? null
-  }
-
-  const daily = new Map<string, MetricTotals>()
-  for (const r of mine) {
-    const fx = currencies.length > 1 ? rates.get(r.currency ?? 'BRL') ?? 1 : 1
-    for (const [date, m] of r.daily) {
-      const d = daily.get(date) ?? emptyTotals()
-      addTotals(d, { ...m, spend: m.spend * fx, conversionValue: m.conversionValue * fx })
-      daily.set(date, d)
-    }
-  }
-
-  const now = new Date().toISOString()
-  const rows = dateList(range.since, range.until).map((date) => {
-    const m = daily.get(date) ?? emptyTotals()
-    return {
-      client_id: store.id,
-      date,
-      spend: m.spend,
-      impressions: m.impressions,
-      clicks: m.clicks,
-      reach: m.reach,
-      revenue: m.conversionValue,
-      orders: m.conversions,
-      sessions: m.landingPageViews,
-      add_to_cart: m.addToCart,
-      checkouts_initiated: m.initiateCheckout,
-      updated_at: now,
-    }
-  })
-  const { error } = await admin.from('client_daily_metrics').upsert(rows, { onConflict: 'client_id,date' })
-  if (error) {
-    console.error(`[${FN}] falha ao gravar métricas da loja ${store.id}:`, error.message)
-    out.reason = 'Falha ao gravar as métricas da loja.'
-    return out
-  }
-
-  await syncCartPanda(admin, store, range)
-  out.status = 'written'
-  out.accounts_used = mine.map((r) => r.account)
-  return out
-}
-
-Deno.serve(instrument(FN, async (req: Request) => {
-  const pre = handleCors(req)
-  if (pre) return pre
-  try {
-    if (req.method !== 'POST') throw new HttpError(405, 'Use POST.')
-    const admin = createAdminClient()
-
-    const body = await parseBody(req, bodySchema)
-
-    // Interno (service role / X-Internal-Auth) pode sincronizar qualquer workspace; agência só o dela.
-    const workspaceId = isInternalRequest(req)
-      ? body.workspace_id ?? null
-      : (await requireAgency(req, admin, { workspaceId: body.workspace_id })).workspaceId
-
-    const range = resolveRange(body.days, body.date_preset ?? body.datePreset)
-    const accountId = body.account_id ?? body.accountId
-    const stores = await loadStores(admin, workspaceId, body.client_id, accountId)
-
-    if (!stores.length) {
-      return jsonResponse({
-        success: true,
-        message: 'Nenhuma loja com conta de anúncio vinculada.',
-        range, results: [], stores: [], skipped: [],
-        clients_synced: 0, accounts_checked: 0, accounts_linked: 0,
-        synced_at: new Date().toISOString(),
-      })
-    }
-
-    // Mesma conta em duas lojas: lê a Meta uma vez só.
-    const pairs = new Map<string, { workspaceId: string; account: string }>()
-    for (const s of stores) for (const a of s.accounts) pairs.set(`${s.workspaceId}|${a}`, { workspaceId: s.workspaceId, account: a })
-    console.log(`[${FN}] ${stores.length} loja(s), ${pairs.size} conta(s), ${range.since} a ${range.until}`)
-
-    const accountResults = await mapPool([...pairs.values()], 3, (p) => syncAccount(admin, p.workspaceId, p.account, range))
-    const byKey = new Map(accountResults.map((r) => [`${r.workspaceId}|${r.account}`, r]))
-
-    // Uma leitura de cotação para todas as moedas lidas (insights e soma das lojas).
-    const rates = await loadFxToBrl(
-      admin,
-      accountResults.filter((r) => r.status === 'synced' && r.currency).map((r) => r.currency!),
-      range.until,
-    )
-    const insightNotes = new Map<string, string | null>()
-    for (const r of accountResults) insightNotes.set(`${r.workspaceId}|${r.account}`, await writeInsights(admin, r, rates))
-
-    const storeOutcomes: StoreOutcome[] = []
-    for (const s of stores) storeOutcomes.push(await writeStore(admin, s, byKey, range, rates))
-
-    const results = accountResults.map((r) => ({
-      account: r.account,
-      status: r.status,
-      reason: r.reason,
-      insights_note: insightNotes.get(`${r.workspaceId}|${r.account}`) ?? null,
-      campaigns_count: r.campaigns,
-      insights_count: r.insightRows.length,
-      client_ids: stores.filter((s) => s.workspaceId === r.workspaceId && s.accounts.includes(r.account)).map((s) => s.id),
-    }))
-
-    return jsonResponse({
-      success: true,
-      range,
-      results,
-      stores: storeOutcomes,
-      skipped: results.filter((r) => r.status === 'skipped').map((r) => ({ account: r.account, motivo: r.reason })),
-      clients_synced: storeOutcomes.filter((s) => s.status === 'written').length,
-      accounts_checked: accountResults.length,
-      accounts_linked: accountResults.filter((r) => r.status === 'synced').length,
-      synced_at: new Date().toISOString(),
-    })
-  } catch (err) {
-    return errorResponse(err, FN)
-  }
-}))
+}));

@@ -6,7 +6,6 @@ import { useTranslation } from "react-i18next";
 import type { DateRange } from "react-day-picker";
 import { getTodayInBrazil, formatDateInBrazil, getTodayStringInBrazil } from "@/lib/dateUtils";
 import { useDashboard } from "@/contexts/DashboardContext";
-import { usePermissions } from "@/contexts/PermissionsContext";
 
 export type OverviewDateRange = "today" | "7d" | "month" | "custom";
 
@@ -66,19 +65,6 @@ const INITIAL_CHARTS_DATA: ChartsData = {
   hourlyHeatmap: [],
 };
 
-// Lista de ids grande no .in() estoura o tamanho da URL do PostgREST.
-const INSIGHTS_ID_CHUNK = 200;
-
-/** Ids de conta no formato 'act_<n>', sem repetição; ignora valores inválidos. */
-export function normalizeAccountIds(ids: string[]): string[] {
-  const out = new Set<string>();
-  for (const raw of ids) {
-    const m = /^(?:act_)?(\d+)$/.exec(String(raw).trim());
-    if (m) out.add(`act_${m[1]}`);
-  }
-  return [...out];
-}
-
 // 🔥 TIMEZONE AWARE: Usar timezone do Brasil para evitar pedir dados do futuro
 function getBounds(filter: OverviewDateRange, customRange?: DateRange | undefined) {
   // Obter hoje no timezone do Brasil
@@ -129,8 +115,7 @@ export function useOverviewMetrics(
   const [isLoading, setIsLoading] = useState(false);
   const [lastSyncTime, setLastSyncTime] = useState<Date | null>(null);
   const { i18n } = useTranslation();
-  const { selectedAccountId, selectedClientId, viewMode, clients, workspaceId } = useDashboard();
-  const { isClient } = usePermissions();
+  const { selectedAccountId, selectedClientId, viewMode } = useDashboard();
 
   const effectiveClientId = clientIdOverride !== undefined ? clientIdOverride : selectedClientId;
   const effectiveViewMode = clientIdOverride === null ? 'all' : (clientIdOverride ? 'client' : viewMode);
@@ -148,21 +133,45 @@ export function useOverviewMetrics(
       }
 
       let accountIdsToFetch: string[] = [];
+      let accountPlatformMap: Record<string, string> = {};
 
-      // LÓGICA DE SELEÇÃO (LOJA vs CONTA vs VISÃO GERAL)
+      // LÓGICA DE SELEÇÃO (FOLDER vs ACCOUNT)
       if (effectiveViewMode === 'account' && selectedAccountId) {
-        accountIdsToFetch = normalizeAccountIds([selectedAccountId]);
+        // Modo Conta Única
+        accountIdsToFetch = [selectedAccountId];
+        // Tentar buscar plataforma se possível, senão default
+        accountPlatformMap[selectedAccountId] = "Meta Ads"; // Default assumption or fetch
       } else if (effectiveViewMode === 'client' && effectiveClientId) {
-        // Loja: contas vinculadas em agency_clients.selected_ad_accounts (podem ser de BMs diferentes)
+        // Modo Pasta (Cliente) - Buscar contas selecionadas do cliente em agency_clients
         const { data: clientData } = await (supabase as any)
           .from('agency_clients')
           .select('selected_ad_accounts')
           .eq('id', effectiveClientId)
-          .maybeSingle();
-        accountIdsToFetch = normalizeAccountIds(clientData?.selected_ad_accounts || []);
+          .single();
+
+        if (clientData?.selected_ad_accounts && clientData.selected_ad_accounts.length > 0) {
+          // Normalize account IDs to always have 'act_' prefix for consistency with DB
+          accountIdsToFetch = clientData.selected_ad_accounts.map((id: string) =>
+            id.startsWith('act_') ? id : `act_${id}`
+          );
+          accountIdsToFetch.forEach((accountId: string) => {
+            accountPlatformMap[accountId] = "Meta Ads";
+          });
+        }
       } else {
-        // Visão geral: contas vinculadas às lojas do workspace atual
-        accountIdsToFetch = normalizeAccountIds(clients.flatMap((c) => c.selected_ad_accounts || []));
+        // Fallback: Se nada selecionado, buscar primeira conta ativa
+        const { data: account } = await supabase
+          .from('ad_accounts')
+          .select('id')
+          .eq('user_id', user.id)
+          .eq('status', 'ACTIVE')
+          .limit(1)
+          .maybeSingle();
+
+        if (account) {
+          accountIdsToFetch = [account.id];
+          accountPlatformMap[account.id] = "Meta Ads";
+        }
       }
 
       if (accountIdsToFetch.length === 0) {
@@ -189,6 +198,11 @@ export function useOverviewMetrics(
       }
 
       const campaignIds = campaigns.map((campaign) => campaign.id);
+      const campaignAccountMap = campaigns.reduce((acc, camp) => {
+        if (camp.account_id) acc[camp.id] = camp.account_id;
+        return acc;
+      }, {} as Record<string, string>);
+
       const campaignNamesMap = campaigns.reduce((acc, camp) => {
         acc[camp.id] = camp.name || "Campanha sem nome";
         return acc;
@@ -199,19 +213,16 @@ export function useOverviewMetrics(
         return acc;
       }, {} as Record<string, string>);
 
-      // CONSTRUIR QUERY COM FILTRO DE DATA OBRIGATÓRIO (em lotes: lista grande de ids estoura a URL)
-      const insights: any[] = [];
-      for (let i = 0; i < campaignIds.length; i += INSIGHTS_ID_CHUNK) {
-        const { data: chunk, error: insightsError } = await (supabase as any)
-          .from("insights")
-          .select("entity_id, entity_type, date, spend, conversions, roas, impressions, clicks, revenue")
-          .eq("entity_type", "CAMPAIGN")
-          .in("entity_id", campaignIds.slice(i, i + INSIGHTS_ID_CHUNK))
-          .gte("date", bounds.start)
-          .lte("date", bounds.end);
-        if (insightsError) throw insightsError;
-        insights.push(...(chunk || []));
-      }
+      // CONSTRUIR QUERY COM FILTRO DE DATA OBRIGATÓRIO
+      const { data: insights, error: insightsError } = await (supabase as any)
+        .from("insights")
+        .select("entity_id, entity_type, date, spend, conversions, roas, impressions, clicks, revenue")
+        .eq("entity_type", "CAMPAIGN")
+        .in("entity_id", campaignIds)
+        .gte("date", bounds.start)
+        .lte("date", bounds.end);
+
+      if (insightsError) throw insightsError;
 
       if (!insights || insights.length === 0) {
         return { metrics: INITIAL_METRICS, chartsData: INITIAL_CHARTS_DATA, topCampaigns: [] };
@@ -398,7 +409,7 @@ export function useOverviewMetrics(
           acc[campaignId] = {
             id: campaignId,
             name: campaignNamesMap[campaignId] || 'Campanha Desconhecida',
-            platform: 'Meta Ads',
+            platform: accountPlatformMap[campaignAccountMap[campaignId]] || 'Meta Ads',
             spend: 0,
             revenue: 0,
             conversions: 0,
@@ -439,7 +450,7 @@ export function useOverviewMetrics(
       console.error("Erro ao carregar métricas do overview:", error);
       return { metrics: INITIAL_METRICS, chartsData: INITIAL_CHARTS_DATA, topCampaigns: [] };
     }
-  }, [selectedAccountId, effectiveClientId, effectiveViewMode, bounds.end, bounds.start, i18n.language, dateFilter, clients]);
+  }, [selectedAccountId, effectiveClientId, effectiveViewMode, bounds.end, bounds.start, i18n.language, dateFilter]);
 
   // 🔥 SWR: Carregar métricas do DB (não bloqueia UI)
   const refetch = useCallback(async (showLoading = true, forceSync = false) => {
@@ -451,10 +462,9 @@ export function useOverviewMetrics(
       setTopCampaigns(data.topCampaigns);
       setLastSyncTime(new Date());
 
-      const entityId = effectiveClientId || selectedAccountId;
-      if (entityId) {
+      if (selectedClientId) {
         // When clicking refresh button, we force the background sync
-        await triggerSync(entityId, forceSync);
+        await triggerSync(selectedClientId, forceSync);
       }
       return data;
     } catch (error) {
@@ -466,12 +476,9 @@ export function useOverviewMetrics(
     } finally {
       if (showLoading) setIsLoading(false);
     }
-  }, [fetchMetricsData, effectiveClientId, selectedAccountId]);
+  }, [fetchMetricsData, effectiveClientId]);
 
-  // Sync pelo servidor: a edge soma TODAS as contas da loja, cada uma com o token
-  // do perfil dono dela. Cliente do portal não dispara sync (é ação da agência).
   const triggerSync = useCallback(async (entityId: string, force = false) => {
-    if (isClient || !entityId) return;
     try {
       const throttleKey = `last_sync_${entityId}`;
       const lastSync = localStorage.getItem(throttleKey);
@@ -482,29 +489,46 @@ export function useOverviewMetrics(
         return;
       }
 
-      let target: Record<string, string> | null = null;
-      if (effectiveViewMode === 'client' && effectiveClientId) {
-        target = { client_id: effectiveClientId };
-      } else if (effectiveViewMode === 'account' && selectedAccountId) {
-        const [accountId] = normalizeAccountIds([selectedAccountId]);
-        if (accountId) target = { account_id: accountId };
-      }
-      if (!target) return;
+      let accountIds: string[] = [];
 
-      const days = dateFilter === 'today' ? 1 : dateFilter === 'month' ? 31 : dateFilter === 'custom' ? 30 : 7;
-      const { error } = await supabase.functions.invoke('sync-meta-campaigns', {
-        body: { ...target, ...(workspaceId ? { workspace_id: workspaceId } : {}), days },
-      });
-      if (error) console.warn('[useOverviewMetrics] Sync falhou:', error.message);
+      if (viewMode === 'client' && selectedClientId) {
+        const { data: clientData } = await (supabase as any)
+          .from('agency_clients')
+          .select('selected_ad_accounts')
+          .eq('id', selectedClientId)
+          .single();
+        // Normalize account IDs to always have 'act_' prefix for consistency with DB
+        accountIds = (clientData?.selected_ad_accounts || []).map((id: string) =>
+          id.startsWith('act_') ? id : `act_${id}`
+        );
+      } else if (selectedAccountId) {
+        accountIds = [selectedAccountId];
+      }
+
+      if (accountIds.length === 0) return;
+
+      console.log(`[useOverviewMetrics] Background sync para ${accountIds.length} contas...`);
+
+      // Disparar sync para todas as contas (em paralelo)
+      await Promise.allSettled(accountIds.map(accId =>
+        supabase.functions.invoke('sync-meta-campaigns', {
+          body: {
+            accountId: accId,
+            workspace_id: workspaceId,
+            force: true, // Forçar sync para garantir dados frescos
+            days: dateFilter === 'today' ? 1 : 7 // Otimizar sync baseado no filtro
+          }
+        })
+      ));
 
       localStorage.setItem(throttleKey, now.toString()); // Update sync time
 
-      // Recarregar dados locais após sync
+      // Recarregar dados locais após sync bem sucedido
       await refetch(false); // silent=true para não piscar loading
     } catch (err) {
       console.error('[useOverviewMetrics] Error in background sync:', err);
     }
-  }, [isClient, selectedAccountId, effectiveClientId, effectiveViewMode, dateFilter, workspaceId, refetch]);
+  }, [selectedAccountId, effectiveClientId, effectiveViewMode, dateFilter, refetch]);
 
   // 🔥 SYNC: Disparar sincronização em background se necessário
   useEffect(() => {

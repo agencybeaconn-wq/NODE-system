@@ -23,12 +23,20 @@ export function TargetRoasForm({ accountId }: TargetRoasFormProps) {
     const fetchTargetRoas = async () => {
       setIsLoading(true);
       try {
-        // Meta é global por usuário, não precisa de account_id.
-        // O invoke já envia o JWT da sessão.
+        const { data: { session } } = await supabase.auth.getSession();
+        if (!session?.access_token) {
+          throw new Error("Sessão não encontrada");
+        }
+
+        // Meta é global por usuário, não precisa de account_id
         const { data, error } = await supabase.functions.invoke('manage-client-goal', {
           body: {
             metric: 'target_roas',
             action: 'GET'
+            // account_id não é mais obrigatório (meta global por usuário)
+          },
+          headers: {
+            Authorization: `Bearer ${session.access_token}`
           }
         });
 
@@ -68,13 +76,21 @@ export function TargetRoasForm({ accountId }: TargetRoasFormProps) {
 
     setIsSaving(true);
     try {
-      // Meta é global por usuário, account_id não é obrigatório.
-      // O invoke já envia o JWT da sessão.
+      const { data: { session } } = await supabase.auth.getSession();
+      if (!session?.access_token) {
+        throw new Error("Sessão não encontrada");
+      }
+
+      // Meta é global por usuário, account_id não é mais obrigatório
       const { data, error } = await supabase.functions.invoke('manage-client-goal', {
         body: {
           metric: 'target_roas',
           action: 'SET',
           target_value: value
+          // account_id não é mais obrigatório (meta global por usuário)
+        },
+        headers: {
+          Authorization: `Bearer ${session.access_token}`
         }
       });
 
