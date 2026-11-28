@@ -288,67 +288,11 @@ async function loadFxToBrl(admin: SupabaseClient, currencies: string[], until: s
     console.error(`[${FN}] falha ao ler fx_rates:`, error.message)
     return rates
   }
-  const dated = new Map<string, string>()
-  for (const r of (data ?? []) as { currency: string; rate: number | string; date: string }[]) {
+  for (const r of (data ?? []) as { currency: string; rate: number | string }[]) {
     const v = Number(r.rate)
-    if (!rates.has(r.currency) && Number.isFinite(v) && v > 0) {
-      rates.set(r.currency, v)
-      dated.set(r.currency, r.date)
-    }
-  }
-  // O sync não pode depender de alguém abrir um painel para a cotação existir:
-  // sem cotação, ou com a do dia faltando num sync que vai até hoje, busca ao vivo
-  // na mesma fonte do front (src/lib/fxRates.ts) e guarda. Se a fonte falhar,
-  // segue com a última cotação guardada (ou sem nenhuma, e a loja não é regravada).
-  const today = todayInBrazil()
-  for (const cur of others) {
-    const stale = until >= today && dated.get(cur) !== today
-    if (rates.has(cur) && !stale) continue
-    const live = await fetchLiveFxToBrl(cur)
-    if (live === null) continue
-    rates.set(cur, live.rate)
-    const { error: upErr } = await admin
-      .from('fx_rates')
-      .upsert({ date: today, currency: cur, rate: live.rate, source: live.source }, { onConflict: 'date,currency' })
-    if (upErr) console.error(`[${FN}] falha ao guardar cotação de ${cur}:`, upErr.message)
+    if (!rates.has(r.currency) && Number.isFinite(v) && v > 0) rates.set(r.currency, v)
   }
   return rates
-}
-
-/**
- * Cotação ao vivo para BRL, sem chave. Tenta a AwesomeAPI (a mesma do front) e,
- * se ela recusar o servidor, a taxa de referência do Banco Central Europeu
- * (Frankfurter). Null se as duas falharem.
- */
-async function fetchLiveFxToBrl(currency: string): Promise<{ rate: number; source: string } | null> {
-  if (!/^[A-Z]{3}$/.test(currency)) return null
-  const sources: { source: string; url: string; pick: (b: any) => unknown }[] = [
-    {
-      source: 'awesomeapi',
-      url: `https://economia.awesomeapi.com.br/json/last/${currency}-BRL`,
-      pick: (b) => b?.[`${currency}BRL`]?.bid,
-    },
-    {
-      source: 'frankfurter',
-      url: `https://api.frankfurter.dev/v1/latest?base=${currency}&symbols=BRL`,
-      pick: (b) => b?.rates?.BRL,
-    },
-  ]
-  for (const s of sources) {
-    try {
-      const res = await fetch(s.url, { signal: AbortSignal.timeout(8_000) })
-      if (!res.ok) {
-        console.error(`[${FN}] cotação de ${currency}: ${s.source} respondeu ${res.status}`)
-        continue
-      }
-      const rate = Number(s.pick(await res.json()))
-      if (Number.isFinite(rate) && rate > 0) return { rate, source: s.source }
-      console.error(`[${FN}] cotação de ${currency}: ${s.source} sem valor válido`)
-    } catch (err) {
-      console.error(`[${FN}] cotação de ${currency}: ${s.source} falhou:`, err instanceof Error ? err.message : 'erro')
-    }
-  }
-  return null
 }
 
 /**
