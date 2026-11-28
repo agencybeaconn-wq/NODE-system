@@ -12,6 +12,7 @@ import { useAdPixels } from "@/hooks/useAdPixels";
 import { supabase } from "@/integrations/supabase/client";
 import { cn } from "@/lib/utils";
 import { CustomAudienceSearch } from "@/components/ui/CustomAudienceSearch";
+import { getEdgeErrorMessage } from "@/lib/edgeError";
 
 interface CreateAudienceDialogProps {
     open: boolean;
@@ -83,17 +84,7 @@ export function CreateAudienceDialog({ open, onOpenChange, onCreated }: CreateAu
 
         setIsCreating(true);
         try {
-            // Get access token
-            const { data: accountData } = await supabase
-                .from('ad_accounts')
-                .select('access_token')
-                .eq('id', selectedAccountId)
-                .single();
-
-            if (!accountData?.access_token) {
-                throw new Error('Token de acesso não encontrado');
-            }
-
+            // O token Meta é resolvido no servidor pela conta.
             let result;
 
             if (audienceType === 'website') {
@@ -101,7 +92,6 @@ export function CreateAudienceDialog({ open, onOpenChange, onCreated }: CreateAu
                     body: {
                         action: 'CREATE_WEBSITE',
                         accountId: selectedAccountId,
-                        accessToken: accountData.access_token,
                         name: websiteName,
                         pixelId: selectedPixelId,
                         retentionDays,
@@ -110,7 +100,7 @@ export function CreateAudienceDialog({ open, onOpenChange, onCreated }: CreateAu
                     }
                 });
 
-                if (error || data?.error) throw new Error(error?.message || data?.error);
+                if (error || data?.error) throw new Error(error ? await getEdgeErrorMessage(error, error.message) : data.error);
                 result = data.audience;
             } else if (audienceType === 'lookalike') {
                 // Auto-generate name if not provided
@@ -120,7 +110,6 @@ export function CreateAudienceDialog({ open, onOpenChange, onCreated }: CreateAu
                     body: {
                         action: 'CREATE_LOOKALIKE',
                         accountId: selectedAccountId,
-                        accessToken: accountData.access_token,
                         name: audienceName,
                         originAudienceId: originAudience?.id,
                         ratio: lookalikeRatio / 100, // Convert to 0.01-0.10
@@ -128,7 +117,7 @@ export function CreateAudienceDialog({ open, onOpenChange, onCreated }: CreateAu
                     }
                 });
 
-                if (error || data?.error) throw new Error(error?.message || data?.error);
+                if (error || data?.error) throw new Error(error ? await getEdgeErrorMessage(error, error.message) : data.error);
                 result = data.audience;
             }
 

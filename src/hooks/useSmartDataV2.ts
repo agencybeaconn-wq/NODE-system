@@ -2,8 +2,9 @@ import { useState, useEffect, useCallback } from 'react';
 import { supabase } from '@/integrations/supabase/client';
 import { useDashboard } from '@/contexts/DashboardContext';
 import { ClientClassification, classifyClient, ClientMetrics, calculateHealthScore, HealthScoreResult, ScoreDetail } from '@/utils/smartDataLogic';
-import { getFxRate } from '@/lib/fxRates';
+import { fetchStoreMetaInsights } from '@/hooks/useClientMetrics';
 import { toast } from 'sonner';
+import { getEdgeErrorMessage } from '@/lib/edgeError';
 
 export type SmartDataPeriod = 'today' | '7d' | '30d' | 'month';
 
@@ -173,47 +174,8 @@ export function useSmartDataV2() {
                 console.warn('[useSmartDataV2] No scores table:', e);
             }
 
-            // 2. Get Meta access token (same 3-tier fallback as useClientMetrics)
-            let accessToken = '';
-            try {
-                let connections: any[] = [];
-                if (workspaceId) {
-                    const { data } = await (supabase as any).from('fb_connections').select('access_token')
-                        .eq('status', 'connected').eq('workspace_id', workspaceId).not('access_token', 'is', null).limit(1);
-                    connections = data || [];
-                }
-                if (connections.length === 0) {
-                    const { data } = await (supabase as any).from('fb_connections').select('access_token')
-                        .eq('status', 'connected').is('workspace_id', null).not('access_token', 'is', null).order('created_at', { ascending: false }).limit(1);
-                    connections = data || [];
-                }
-                if (connections.length === 0) {
-                    const { data } = await (supabase as any).from('fb_connections').select('access_token')
-                        .eq('status', 'connected').not('access_token', 'is', null).order('created_at', { ascending: false }).limit(1);
-                    connections = data || [];
-                }
-                accessToken = connections[0]?.access_token || '';
-            } catch (e) {
-                console.warn('[useSmartDataV2] Failed to get Meta token:', e);
-            }
-
-            // Helpers (same as useClientMetrics)
-            const getConvActionTypes = (objective: string): string[] => {
-                const n = (objective || '').toUpperCase();
-                if (n.includes('SALE') || n.includes('PURCHASE')) return ['purchase', 'omni_purchase', 'offsite_conversion.fb_pixel_purchase'];
-                if (n.includes('LEAD')) return ['lead', 'onsite_lead', 'leadgen_grouped'];
-                return ['purchase', 'omni_purchase', 'lead', 'onsite_lead'];
-            };
-            const getActionCount = (actions: any[] | undefined, type: string): number => {
-                if (!actions) return 0;
-                const f = actions.find((a: any) => a.action_type === type);
-                return f ? parseInt(f.value) || 0 : 0;
-            };
-
-            const timeRange = JSON.stringify({ since: dateFrom, until: dateTo });
-
-            // 3. Fetch REAL data per client — Meta API direct + CartPanda
-            let metricsMap: Record<string, any> = {};
+            // 2. Dados reais por loja: Meta (via edge, token por conta) + CartPanda
+            const metricsMap: Record<string, any> = {};
 
             const clientPromises = mrrClients.map(async (c: any) => {
                 const result: any = {
@@ -225,86 +187,27 @@ export function useSmartDataV2() {
                     currency: 'BRL', fx_rate: 1,
                 };
 
-                // 3a. META: Call Graph API for each ad account (same as dashboard)
+                // 2a. META: edge resolve o token de cada conta; valores já vêm em BRL.
                 const adAccounts: string[] = c.selected_ad_accounts || [];
-                if (accessToken && adAccounts.length > 0) {
+                if (adAccounts.length > 0) {
                     try {
-                        const fields = 'campaign_id,campaign_name,objective,spend,impressions,clicks,reach,actions,action_values,account_currency';
-                        const accountResults = await Promise.all(
-                            adAccounts.map(async (accId: string) => {
-                                try {
-                                    const fmtId = accId.startsWith('act_') ? accId : `act_${accId}`;
-                                    const url = `https://graph.facebook.com/v21.0/${fmtId}/insights?level=campaign&fields=${fields}&time_range=${encodeURIComponent(timeRange)}&access_token=${accessToken}&limit=500`;
-                                    const resp = await fetch(url);
-                                    const data = await resp.json();
-                                    if (data.error) {
-                                        console.warn(`[useSmartDataV2] Meta error for ${fmtId}:`, data.error.message);
-                                        return { spend: 0, impressions: 0, clicks: 0, reach: 0, conversions: 0, conversionValue: 0, addToCart: 0, initiateCheckout: 0, currency: 'BRL' };
-                                    }
-
-                                    let s = 0, imp = 0, cl = 0, re = 0, conv = 0, val = 0, atc = 0, ic = 0;
-                                    let currency = 'BRL';
-                                    (data.data || []).forEach((row: any) => {
-                                        if (row.account_currency) currency = row.account_currency;
-                                        const actionTypes = getConvActionTypes(row.objective);
-                                        s += parseFloat(row.spend) || 0;
-                                        imp += parseInt(row.impressions) || 0;
-                                        cl += parseInt(row.clicks) || 0;
-                                        re += parseInt(row.reach) || 0;
-                                        atc += getActionCount(row.actions, 'add_to_cart');
-                                        ic += getActionCount(row.actions, 'initiate_checkout');
-
-                                        // Conversions: pick ONLY the first matching action type (avoid double counting)
-                                        if (row.actions) {
-                                            for (const at of actionTypes) {
-                                                const count = getActionCount(row.actions, at);
-                                                if (count > 0) { conv += count; break; }
-                                            }
-                                        }
-                                        // Revenue: pick ONLY the first matching action_value
-                                        if (row.action_values) {
-                                            for (const at of actionTypes) {
-                                                const found = row.action_values.find((a: any) => a.action_type === at);
-                                                if (found) { val += parseFloat(found.value) || 0; break; }
-                                            }
-                                        }
-                                    });
-                                    return { spend: s, impressions: imp, clicks: cl, reach: re, conversions: conv, conversionValue: val, addToCart: atc, initiateCheckout: ic, currency };
-                                } catch { return { spend: 0, impressions: 0, clicks: 0, reach: 0, conversions: 0, conversionValue: 0, addToCart: 0, initiateCheckout: 0, currency: 'BRL' }; }
-                            })
-                        );
-
-                        // Detecta moeda dominante da conta (primeira não-BRL com dados)
-                        let detectedCurrency = 'BRL';
-                        for (const r of accountResults) {
-                            if (r.currency && r.currency !== 'BRL' && (r.spend > 0 || r.conversionValue > 0)) {
-                                detectedCurrency = r.currency;
-                                break;
-                            }
-                        }
-
-                        // Cotação → BRL (1 se já está em BRL)
-                        const fxRate = await getFxRate(detectedCurrency);
-                        result.currency = detectedCurrency;
-                        result.fx_rate = fxRate;
-
-                        // Aggregate all accounts for this client — convertendo valores monetários pra BRL
-                        for (const r of accountResults) {
-                            result.spend += r.spend * fxRate;
-                            result.impressions += r.impressions;
-                            result.clicks += r.clicks;
-                            result.reach += r.reach;
-                            result.orders += r.conversions;
-                            result.revenue += r.conversionValue * fxRate;
-                            result.add_to_cart += r.addToCart;
-                            result.checkouts_initiated += r.initiateCheckout;
-                        }
+                        const meta = await fetchStoreMetaInsights({ clientId: c.id, since: dateFrom, until: dateTo, daily: false });
+                        result.currency = meta.dominantCurrency;
+                        result.fx_rate = meta.dominantFx;
+                        result.spend += meta.totals.totalSpend;
+                        result.impressions += meta.totals.totalImpressions;
+                        result.clicks += meta.totals.totalClicks;
+                        result.reach += meta.totals.totalReach;
+                        result.orders += meta.totals.totalConversions;
+                        result.revenue += meta.totals.totalConversionValue;
+                        result.add_to_cart += meta.totals.totalAddToCart;
+                        result.checkouts_initiated += meta.totals.totalInitiateCheckout;
                     } catch (metaErr: any) {
                         console.warn(`[useSmartDataV2] Meta fetch error for ${c.name}:`, metaErr.message);
                     }
                 }
 
-                // 3b. CARTPANDA: Fetch paid orders (revenue) + all statuses (approval rate)
+                // 2b. CARTPANDA: Fetch paid orders (revenue) + all statuses (approval rate)
                 if (c.cartpanda_status === 'connected') {
                     try {
                         // Paid orders (status 3) = revenue + approved count
@@ -474,7 +377,7 @@ export function useSmartDataV2() {
         } finally {
             setIsLoadingLive(false);
         }
-    }, [workspaceId, contextClients, contextIsLoading, period]);
+    }, [contextClients, contextIsLoading, period]);
 
     // Phase 1: instant load
     useEffect(() => {
@@ -505,7 +408,7 @@ export function useSmartDataV2() {
             const days = daysMap[period];
 
             const { data, error: fnError } = await supabase.functions.invoke('sync-meta-campaigns', {
-                body: { workspace_id: workspaceId, days }
+                body: { ...(workspaceId ? { workspace_id: workspaceId } : {}), days }
             });
 
             if (fnError) throw new Error(fnError.message || 'Erro ao sincronizar com Meta');
@@ -513,20 +416,22 @@ export function useSmartDataV2() {
             const clientsSynced = data?.clients_synced ?? 0;
             const results = data?.results || [];
             const errors = results.filter((r: any) => r.status === 'error');
+            const semPerfil = (data?.skipped || []).length;
+            const avisoPerfil = semPerfil > 0 ? ` · ${semPerfil} conta(s) sem perfil conectado` : '';
 
             await fetchData();
 
             if (errors.length > 0 && clientsSynced === 0) {
                 toast.error('Sync com erros', {
                     id: 'meta-sync',
-                    description: `Verifique se as contas Meta estão vinculadas aos clientes em Conexões.`
+                    description: `${errors[0]?.reason || 'Verifique se as contas Meta estão vinculadas aos clientes.'}${avisoPerfil}`
                 });
             } else {
                 toast.success('Sincronizado!', {
                     id: 'meta-sync',
                     description: clientsSynced > 0
-                        ? `${clientsSynced} cliente(s) atualizados · ${label}`
-                        : 'Sem novos dados. Vincule contas Meta aos clientes em Conexões.'
+                        ? `${clientsSynced} cliente(s) atualizados · ${label}${avisoPerfil}`
+                        : `Sem novos dados. Vincule contas Meta aos clientes na página de cada loja.${avisoPerfil}`
                 });
             }
         } catch (err: any) {
@@ -538,36 +443,34 @@ export function useSmartDataV2() {
         }
     };
 
+    // Ajuste manual do dia. Grava pelo servidor (edge meta-client-insights):
+    // client_daily_metrics não aceita escrita do navegador.
     const updateClientMetric = async (clientId: string, field: string, value: number) => {
         setIsLoading(true);
         try {
-            const today = new Date().toISOString().split('T')[0];
-            let updatePayload: any = { client_id: clientId, date: today };
+            const client = clients.find(c => c.id === clientId);
+            const values: Record<string, number> = {};
 
             if (field === 'roas') {
-                const client = clients.find(c => c.id === clientId);
-                const spend = client?.spend || 0;
-                updatePayload.revenue = value * spend;
+                values.revenue = value * (client?.spend || 0);
             } else if (field === 'faturamento') {
-                updatePayload.revenue = value;
+                values.revenue = value;
             } else if (field === 'taxaConversaoSite') {
-                const client = clients.find(c => c.id === clientId);
-                const sessions = client?.metrics.sessions || 1000;
-                updatePayload.orders = Math.round((value / 100) * sessions);
+                values.orders = Math.round((value / 100) * (client?.metrics.sessions || 1000));
             } else if (field === 'taxaAprovacao') {
-                const client = clients.find(c => c.id === clientId);
                 const orders = client?.metrics.orders || 10;
-                updatePayload.approved_transactions = Math.round((value / 100) * orders);
-                updatePayload.transaction_count = orders;
+                values.approved_transactions = Math.round((value / 100) * orders);
+                values.transaction_count = orders;
+            } else if (['spend', 'revenue', 'orders', 'approved_transactions', 'transaction_count'].includes(field)) {
+                values[field] = value;
             } else {
-                updatePayload[field] = value;
+                throw new Error(`O campo "${field}" não pode ser ajustado manualmente.`);
             }
 
-            const { error } = await (supabase as any)
-                .from('client_daily_metrics')
-                .upsert(updatePayload, { onConflict: 'client_id,date' });
-
-            if (error) throw error;
+            const { error } = await supabase.functions.invoke('meta-client-insights', {
+                body: { action: 'set_manual', client_id: clientId, values }
+            });
+            if (error) throw new Error(await getEdgeErrorMessage(error, 'Não foi possível salvar o ajuste.'));
             await fetchData();
         } catch (err: any) {
             console.error('[useSmartDataV2] Error updating metric:', err);

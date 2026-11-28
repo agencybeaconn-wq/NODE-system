@@ -349,8 +349,8 @@ export function ChatProvider({ children }: { children: ReactNode }) {
             const { data: accountData } = await supabase
                 .from('ad_accounts')
                 .select('name')
-                .eq('id', selectedAccountId)
-                .single();
+                .eq('account_id', selectedAccountId) // selectedAccountId é 'act_<n>', não o uuid
+                .maybeSingle();
 
             if (accountData) {
                 setCurrentAccountName(accountData.name);

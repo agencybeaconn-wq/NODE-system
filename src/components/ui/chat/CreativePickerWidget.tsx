@@ -7,6 +7,7 @@ import { CheckCircle2, Loader2, Image as ImageIcon, Film, Plus, Play } from "luc
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { cn } from "@/lib/utils";
+import { getEdgeErrorMessage } from "@/lib/edgeError";
 
 interface MetaAsset {
     id: string;
@@ -33,20 +34,12 @@ export const CreativePickerWidget = ({ accountId, selectedCreatives, onSelect, m
         queryFn: async () => {
             if (!accountId) return [];
 
-            // Get token
-            const { data: accountData } = await supabase
-                .from('ad_accounts')
-                .select('access_token')
-                .eq('id', accountId)
-                .single();
-
-            if (!accountData?.access_token) throw new Error("Access token not found.");
-
+            // O token Meta é resolvido no servidor pela conta.
             const { data, error } = await supabase.functions.invoke('manage-meta-assets', {
-                body: { accountId: accountId, action: 'LIST', accessToken: accountData.access_token }
+                body: { accountId, action: 'LIST' }
             });
 
-            if (error || data.error) throw new Error(error?.message || data.error);
+            if (error || data?.error) throw new Error(error ? await getEdgeErrorMessage(error, error.message) : data.error);
 
             return data.data as MetaAsset[];
         },

@@ -1,92 +1,97 @@
 // Edge function: report-metrics
-// Endpoint leve pra gerar relatorio de uma conta de anuncios em um periodo.
-// Vai DIRETO na Meta Graph API (level=account, 1 request) -- nao usa o banco.
-// Adoptado do app Leverads.AI 2026-05-19.
-// @ts-nocheck
+// Relatório leve de uma conta de anúncio num período (level=account, 1 request).
+// Vai direto na Graph API, sem gravar no banco. Exige login da agência; o token
+// é o do perfil dono da conta (_shared/meta.ts), nunca vem do body.
+import { instrument } from '../_shared/logger.ts'
+import { z } from 'https://esm.sh/zod@3.25.76'
+import {
+  createAdminClient,
+  errorResponse,
+  getAccountToken,
+  graph,
+  handleCors,
+  jsonResponse,
+  metaZ,
+  parseBody,
+  requireAgency,
+} from '../_shared/meta.ts'
 
-const corsHeaders = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
-  'Access-Control-Allow-Methods': 'POST, OPTIONS'
-};
-const META_API_VERSION = 'v24.0';
+const dia = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Data no formato AAAA-MM-DD.')
 
-function jsonResponse(payload, status = 200) {
-  return new Response(JSON.stringify(payload), {
-    status,
-    headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-  });
+const bodySchema = z
+  .object({
+    accountId: metaZ.actId,
+    since: dia,
+    until: dia,
+    workspace_id: metaZ.uuid.nullish(),
+  })
+  .refine((b) => b.since <= b.until, { message: 'since não pode ser depois de until.', path: ['since'] })
+
+interface MetaAction {
+  action_type: string
+  value?: string
 }
 
-function countFirstAvailable(actions, preferredTypes) {
-  if (!Array.isArray(actions)) return 0;
+interface InsightRow {
+  spend?: string
+  clicks?: string
+  impressions?: string
+  actions?: MetaAction[]
+  action_values?: MetaAction[]
+}
+
+function countFirstAvailable(actions: MetaAction[] | undefined, preferredTypes: string[]): number {
+  if (!Array.isArray(actions)) return 0
   for (const type of preferredTypes) {
-    const found = actions.find((a) => a.action_type === type);
-    if (found) return parseFloat(found.value || '0');
+    const found = actions.find((a) => a.action_type === type)
+    if (found) return parseFloat(found.value || '0')
   }
-  return 0;
+  return 0
 }
 
-import { instrument } from "../_shared/logger.ts";
-Deno.serve(instrument("report-metrics", async (req) => {
-  if (req.method === 'OPTIONS') {
-    return new Response('ok', { headers: corsHeaders });
-  }
+Deno.serve(instrument('report-metrics', async (req: Request) => {
+  const pre = handleCors(req)
+  if (pre) return pre
+
   try {
-    const body = await req.json();
-    let { accountId, accessToken, since, until } = body || {};
+    const admin = createAdminClient()
+    const body = await parseBody(req, bodySchema)
+    const ctx = await requireAgency(req, admin, { workspaceId: body.workspace_id })
+    const { token } = await getAccountToken(admin, ctx.workspaceId, body.accountId)
 
-    if (!accountId || !accessToken || !since || !until) {
-      return jsonResponse({ error: 'Faltando accountId, accessToken, since ou until' }, 400);
-    }
-    if (!accountId.startsWith('act_')) accountId = `act_${accountId}`;
+    const json = await graph<{ data?: InsightRow[] }>(token, `${body.accountId}/insights`, {
+      level: 'account',
+      time_range: JSON.stringify({ since: body.since, until: body.until }),
+      fields: 'spend,clicks,impressions,actions,action_values,purchase_roas',
+    })
 
-    const fields = ['spend', 'clicks', 'impressions', 'actions', 'action_values', 'purchase_roas'].join(',');
-
-    const url = `https://graph.facebook.com/${META_API_VERSION}/${accountId}/insights?level=account&time_range=${encodeURIComponent(JSON.stringify({ since, until }))}&fields=${fields}&access_token=${encodeURIComponent(accessToken)}`;
-
-    const res = await fetch(url);
-    const json = await res.json();
-
-    if (!res.ok || json.error) {
-      console.error('Meta API error:', json.error || res.status);
-      return jsonResponse({ error: json.error?.message || `Meta API ${res.status}` }, 502);
-    }
-
-    const rows = json.data || [];
-    if (rows.length === 0) {
-      return jsonResponse({
-        spend: 0, revenue: 0, purchases: 0, clicks: 0, impressions: 0,
-        cpa: 0, ticket: 0, roas: 0, convRate: 0
-      });
-    }
-
-    let spend = 0, clicks = 0, impressions = 0, purchases = 0, revenue = 0, landingPageViews = 0;
-
-    for (const row of rows) {
-      spend += parseFloat(row.spend || '0');
-      clicks += parseInt(row.clicks || '0');
-      impressions += parseInt(row.impressions || '0');
-      purchases += countFirstAvailable(row.actions, ['omni_purchase', 'purchase']);
-      landingPageViews += countFirstAvailable(row.actions, ['landing_page_view']);
+    let spend = 0, clicks = 0, impressions = 0, purchases = 0, revenue = 0, landingPageViews = 0
+    for (const row of json.data ?? []) {
+      spend += parseFloat(row.spend || '0')
+      clicks += parseInt(row.clicks || '0')
+      impressions += parseInt(row.impressions || '0')
+      purchases += countFirstAvailable(row.actions, ['omni_purchase', 'purchase'])
+      landingPageViews += countFirstAvailable(row.actions, ['landing_page_view'])
       if (Array.isArray(row.action_values)) {
         const purchaseValue = row.action_values.find((v) => v.action_type === 'omni_purchase')
-          || row.action_values.find((v) => v.action_type === 'purchase');
-        if (purchaseValue) revenue += parseFloat(purchaseValue.value || '0');
+          || row.action_values.find((v) => v.action_type === 'purchase')
+        if (purchaseValue) revenue += parseFloat(purchaseValue.value || '0')
       }
     }
 
-    const cpa = purchases > 0 ? spend / purchases : 0;
-    const ticket = purchases > 0 ? revenue / purchases : 0;
-    const roas = spend > 0 ? revenue / spend : 0;
-    const convRate = landingPageViews > 0 ? (purchases / landingPageViews) * 100 : 0;
-
     return jsonResponse({
-      spend, revenue, purchases, clicks, impressions, landingPageViews,
-      cpa, ticket, roas, convRate
-    });
+      spend,
+      revenue,
+      purchases,
+      clicks,
+      impressions,
+      landingPageViews,
+      cpa: purchases > 0 ? spend / purchases : 0,
+      ticket: purchases > 0 ? revenue / purchases : 0,
+      roas: spend > 0 ? revenue / spend : 0,
+      convRate: landingPageViews > 0 ? (purchases / landingPageViews) * 100 : 0,
+    })
   } catch (err) {
-    console.error('report-metrics error:', err);
-    return jsonResponse({ error: err?.message || 'Erro interno' }, 500);
+    return errorResponse(err, 'report-metrics')
   }
-}));
+}))

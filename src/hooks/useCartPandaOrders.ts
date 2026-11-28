@@ -72,32 +72,17 @@ export function useCartPandaOrders(
         // RESOLUTION LOGIC ...
         if (!targetClientId && selectedAccountId) {
             try {
-                // 1. Array search
-                const { data: clientByArray } = await (supabase as any)
+                // selected_ad_accounts é o único vínculo loja -> conta. A mesma conta
+                // pode estar em mais de uma loja: aí não há loja certa e nada é lido
+                // (nunca adivinhar pelo nome, que puxaria dados de outra loja).
+                const { data: clientsByAccount } = await (supabase as any)
                     .from('agency_clients')
                     .select('id')
                     .contains('selected_ad_accounts', [selectedAccountId])
-                    .maybeSingle();
+                    .limit(2);
 
-                if (clientByArray) {
-                    targetClientId = clientByArray.id;
-                } else {
-                    // 2. Name search fallback
-                    const { data: account } = await supabase
-                        .from('ad_accounts')
-                        .select('name')
-                        .eq('id', selectedAccountId)
-                        .single();
-
-                    if (account?.name) {
-                        const { data: clientByName } = await (supabase as any)
-                            .from('agency_clients')
-                            .select('id')
-                            .eq('name', account.name)
-                            .maybeSingle();
-
-                        if (clientByName) targetClientId = clientByName.id;
-                    }
+                if (clientsByAccount?.length === 1) {
+                    targetClientId = clientsByAccount[0].id;
                 }
             } catch (err) {
                 console.error('[useCartPandaOrders] Error resolving client:', err);

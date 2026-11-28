@@ -1,412 +1,307 @@
-// @ts-ignore
-import { instrument } from "../_shared/logger.ts";
-import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
-// @ts-ignore
-import { createClient } from "https://esm.sh/@supabase/supabase-js@2.7.1";
-const corsHeaders = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type"
-};
-const META_API_VERSION = "v24.0";
-serve(instrument("manage-ad-rules", async (req)=>{
-  if (req.method === "OPTIONS") {
-    return new Response("ok", {
-      headers: corsHeaders
-    });
-  }
+// Edge function: manage-ad-rules
+// CRUD das regras de automação (automation_rules) e sincronização com as regras
+// nativas da Meta (adrules_library). Exige login da agência (escrita bloqueia
+// perfil restrito). Toda regra é do workspace do chamador; o token da Meta é o
+// do perfil dono da conta da regra (_shared/meta.ts), nunca vem do body.
+import { instrument } from '../_shared/logger.ts'
+import { createClient, type SupabaseClient } from 'https://esm.sh/@supabase/supabase-js@2'
+import { z } from 'https://esm.sh/zod@3.25.76'
+import {
+  createAdminClient,
+  errorResponse,
+  getAccountToken,
+  graph,
+  handleCors,
+  HttpError,
+  jsonResponse,
+  metaZ,
+  normalizeActId,
+  parseBody,
+  requireAgency,
+} from '../_shared/meta.ts'
+
+const WRITE_ACTIONS = new Set(['CREATE', 'UPDATE', 'DELETE', 'TOGGLE', 'EXECUTE_NOW', 'SYNC_FROM_META'])
+
+const ruleDataSchema = z.object({
+  name: z.string().trim().min(1).max(200).optional(),
+  description: z.string().max(2000).nullish(),
+  status: z.enum(['ACTIVE', 'PAUSED']).optional(),
+  rule_type: z.enum(['LOCAL', 'META_NATIVE']).optional(),
+  trigger_type: z.string().max(50).optional(),
+  schedule_spec: z.record(z.unknown()).nullish(),
+  evaluation_spec: z.record(z.unknown()).optional(),
+  execution_spec: z.record(z.unknown()).optional(),
+})
+
+const bodySchema = z.object({
+  action: z.enum(['CREATE', 'READ_ALL', 'READ_ONE', 'UPDATE', 'DELETE', 'TOGGLE', 'PREVIEW', 'EXECUTE_NOW', 'GET_HISTORY', 'SYNC_FROM_META'], {
+    errorMap: () => ({ message: 'Ação desconhecida.' }),
+  }),
+  ruleId: metaZ.uuid.optional(),
+  ruleData: ruleDataSchema.optional(),
+  accountId: metaZ.actId.optional(),
+  workspaceId: metaZ.uuid.nullish(),
+  workspace_id: metaZ.uuid.nullish(),
+})
+
+interface RuleRow {
+  id: string
+  workspace_id: string | null
+  ad_account_id: string | null
+  status: string | null
+  meta_rule_id: string | null
+  execution_count?: number | null
+}
+
+/** Regra do workspace do chamador; outra ou inexistente vira 404. */
+// deno-lint-ignore no-explicit-any
+async function loadRule(db: SupabaseClient<any, any, any>, ruleId: string, workspaceId: string): Promise<RuleRow> {
+  const { data, error } = await db
+    .from('automation_rules')
+    .select('id, workspace_id, ad_account_id, status, meta_rule_id, execution_count')
+    .eq('id', ruleId)
+    .maybeSingle<RuleRow>()
+  if (error) throw new HttpError(500, 'Não foi possível ler a regra.')
+  if (!data || data.workspace_id !== workspaceId) throw new HttpError(404, 'Regra não encontrada.')
+  return data
+}
+
+const msg = (err: unknown) => (err instanceof Error ? err.message : String(err))
+
+Deno.serve(instrument('manage-ad-rules', async (req: Request) => {
+  const pre = handleCors(req)
+  if (pre) return pre
+
   try {
-    // @ts-ignore
-    const supabaseUrl = Deno.env.get("SUPABASE_URL") ?? "";
-    // @ts-ignore
-    const supabaseServiceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
-    const supabase = createClient(supabaseUrl, supabaseServiceKey, {
-      db: {
-        schema: 'ads'
-      }
-    });
-    const body = await req.json();
-    const { action, ruleId, ruleData, accountId, accessToken, workspaceId } = body;
-    console.log(`📋 [manage-ad-rules] Action: ${action}`);
-    // ==========================================
-    // ACTION: CREATE
-    // ==========================================
-    if (action === "CREATE") {
-      if (!ruleData || !accountId || !workspaceId) {
-        throw new Error("Missing required fields: ruleData, accountId, workspaceId");
-      }
-      // Insert into Supabase first
-      const { data: newRule, error: insertError } = await supabase.from("automation_rules").insert({
-        workspace_id: workspaceId,
-        ad_account_id: accountId,
-        name: ruleData.name,
-        description: ruleData.description || null,
-        status: "ACTIVE",
-        rule_type: ruleData.rule_type || "LOCAL",
-        trigger_type: ruleData.trigger_type || "SCHEDULE",
-        schedule_spec: ruleData.schedule_spec || null,
-        evaluation_spec: ruleData.evaluation_spec,
-        execution_spec: ruleData.execution_spec
-      }).select().single();
-      if (insertError) throw insertError;
-      // If META_NATIVE, sync to Meta's adrules_library
-      if (ruleData.rule_type === "META_NATIVE" && accessToken) {
-        try {
-          console.log(`📤 [manage-ad-rules] Syncing to Meta with payload:`, {
-            evaluation_spec: ruleData.evaluation_spec,
-            execution_spec: ruleData.execution_spec,
-            schedule_spec: ruleData.schedule_spec
-          });
-          const formData = new FormData();
-          formData.append("name", ruleData.name);
-          formData.append("evaluation_spec", JSON.stringify(ruleData.evaluation_spec));
-          formData.append("execution_spec", JSON.stringify(ruleData.execution_spec));
-          formData.append("status", "ENABLED");
-          formData.append("access_token", accessToken);
-          // schedule_spec is required for SCHEDULE evaluation_type
-          if (ruleData.schedule_spec) {
-            formData.append("schedule_spec", JSON.stringify(ruleData.schedule_spec));
-          }
-          const metaRes = await fetch(`https://graph.facebook.com/${META_API_VERSION}/${accountId}/adrules_library`, {
-            method: "POST",
-            body: formData
-          });
-          const metaData = await metaRes.json();
-          console.log(`📥 [manage-ad-rules] Meta response:`, JSON.stringify(metaData));
-          if (metaData.id) {
-            // Update local rule with Meta's ID
-            await supabase.from("automation_rules").update({
-              meta_rule_id: metaData.id,
-              last_synced_at: new Date().toISOString()
-            }).eq("id", newRule.id);
-            newRule.meta_rule_id = metaData.id;
-            console.log(`✅ [manage-ad-rules] Synced to Meta: ${metaData.id}`);
-          } else if (metaData.error) {
-            console.error(`❌ [manage-ad-rules] Meta sync failed:`, JSON.stringify(metaData.error));
-            // Store the error message in the rule for debugging
-            await supabase.from("automation_rules").update({
-              meta_sync_error: metaData.error.message || JSON.stringify(metaData.error),
-              last_synced_at: new Date().toISOString()
-            }).eq("id", newRule.id);
-            newRule.meta_sync_error = metaData.error.message;
-          }
-        } catch (metaErr) {
-          console.error(`❌ [manage-ad-rules] Meta API error:`, metaErr);
-        }
-      }
-      return new Response(JSON.stringify({
-        success: true,
-        rule: newRule
-      }), {
-        headers: {
-          ...corsHeaders,
-          "Content-Type": "application/json"
-        }
-      });
+    const admin = createAdminClient()
+    const body = await parseBody(req, bodySchema)
+    const ctx = await requireAgency(req, admin, {
+      write: WRITE_ACTIONS.has(body.action),
+      workspaceId: body.workspaceId ?? body.workspace_id,
+    })
+    const ws = ctx.workspaceId
+    // Tabelas de regras no schema 'ads' (fora do escopo desta mudança).
+    const db = createClient(Deno.env.get('SUPABASE_URL') ?? '', Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '', {
+      db: { schema: 'ads' },
+      auth: { persistSession: false },
+    })
+    const tokenFor = async (account: string | null) => {
+      if (!account) throw new HttpError(409, 'Regra sem conta de anúncio.')
+      return (await getAccountToken(admin, ws, normalizeActId(account))).token
     }
-    // ==========================================
-    // ACTION: READ_ALL
-    // ==========================================
-    if (action === "READ_ALL") {
-      if (!accountId) throw new Error("Missing accountId");
-      const { data: rules, error } = await supabase.from("automation_rules").select("*").eq("ad_account_id", accountId).neq("status", "DELETED").order("created_at", {
-        ascending: false
-      });
-      if (error) throw error;
-      return new Response(JSON.stringify({
-        success: true,
-        rules
-      }), {
-        headers: {
-          ...corsHeaders,
-          "Content-Type": "application/json"
-        }
-      });
+    const needRule = () => {
+      if (!body.ruleId) throw new HttpError(400, 'ruleId é obrigatório.')
+      return loadRule(db, body.ruleId, ws)
     }
-    // ==========================================
-    // ACTION: READ_ONE
-    // ==========================================
-    if (action === "READ_ONE") {
-      if (!ruleId) throw new Error("Missing ruleId");
-      const { data: rule, error } = await supabase.from("automation_rules").select("*").eq("id", ruleId).single();
-      if (error) throw error;
-      // Fetch recent logs
-      const { data: logs } = await supabase.from("automation_rule_logs").select("*").eq("rule_id", ruleId).order("executed_at", {
-        ascending: false
-      }).limit(10);
-      return new Response(JSON.stringify({
-        success: true,
-        rule,
-        logs: logs || []
-      }), {
-        headers: {
-          ...corsHeaders,
-          "Content-Type": "application/json"
+
+    switch (body.action) {
+      case 'CREATE': {
+        const rd = body.ruleData
+        if (!rd || !body.accountId || !rd.name || !rd.evaluation_spec || !rd.execution_spec) {
+          throw new HttpError(400, 'Informe ruleData (name, evaluation_spec, execution_spec) e accountId.')
         }
-      });
-    }
-    // ==========================================
-    // ACTION: UPDATE
-    // ==========================================
-    if (action === "UPDATE") {
-      if (!ruleId || !ruleData) throw new Error("Missing ruleId or ruleData");
-      const { data: updatedRule, error } = await supabase.from("automation_rules").update({
-        name: ruleData.name,
-        description: ruleData.description,
-        status: ruleData.status,
-        trigger_type: ruleData.trigger_type,
-        schedule_spec: ruleData.schedule_spec,
-        evaluation_spec: ruleData.evaluation_spec,
-        execution_spec: ruleData.execution_spec
-      }).eq("id", ruleId).select().single();
-      if (error) throw error;
-      // TODO: Sync updates to Meta if META_NATIVE
-      return new Response(JSON.stringify({
-        success: true,
-        rule: updatedRule
-      }), {
-        headers: {
-          ...corsHeaders,
-          "Content-Type": "application/json"
-        }
-      });
-    }
-    // ==========================================
-    // ACTION: DELETE (Soft Delete)
-    // ==========================================
-    if (action === "DELETE") {
-      if (!ruleId) throw new Error("Missing ruleId");
-      // Fetch rule to check if it has a Meta ID
-      const { data: rule } = await supabase.from("automation_rules").select("meta_rule_id").eq("id", ruleId).single();
-      // Delete from Meta if synced
-      if (rule?.meta_rule_id && accessToken) {
-        try {
-          await fetch(`https://graph.facebook.com/${META_API_VERSION}/${rule.meta_rule_id}?access_token=${accessToken}`, {
-            method: "DELETE"
-          });
-          console.log(`✅ [manage-ad-rules] Deleted from Meta: ${rule.meta_rule_id}`);
-        } catch (metaErr) {
-          console.error(`❌ [manage-ad-rules] Meta delete failed:`, metaErr);
-        }
-      }
-      // Soft delete locally
-      const { error } = await supabase.from("automation_rules").update({
-        status: "DELETED"
-      }).eq("id", ruleId);
-      if (error) throw error;
-      return new Response(JSON.stringify({
-        success: true
-      }), {
-        headers: {
-          ...corsHeaders,
-          "Content-Type": "application/json"
-        }
-      });
-    }
-    // ==========================================
-    // ACTION: TOGGLE (Pause/Unpause)
-    // ==========================================
-    if (action === "TOGGLE") {
-      if (!ruleId) throw new Error("Missing ruleId");
-      const { data: rule } = await supabase.from("automation_rules").select("status, meta_rule_id").eq("id", ruleId).single();
-      if (!rule) throw new Error("Rule not found");
-      const newStatus = rule.status === "ACTIVE" ? "PAUSED" : "ACTIVE";
-      // Update Meta if synced
-      if (rule.meta_rule_id && accessToken) {
-        try {
-          const formData = new FormData();
-          formData.append("status", newStatus === "ACTIVE" ? "ENABLED" : "DISABLED");
-          formData.append("access_token", accessToken);
-          await fetch(`https://graph.facebook.com/${META_API_VERSION}/${rule.meta_rule_id}`, {
-            method: "POST",
-            body: formData
-          });
-        } catch (metaErr) {
-          console.error(`❌ [manage-ad-rules] Meta toggle failed:`, metaErr);
-        }
-      }
-      const { data: updatedRule, error } = await supabase.from("automation_rules").update({
-        status: newStatus
-      }).eq("id", ruleId).select().single();
-      if (error) throw error;
-      return new Response(JSON.stringify({
-        success: true,
-        rule: updatedRule
-      }), {
-        headers: {
-          ...corsHeaders,
-          "Content-Type": "application/json"
-        }
-      });
-    }
-    // ==========================================
-    // ACTION: PREVIEW
-    // ==========================================
-    if (action === "PREVIEW") {
-      if (!ruleId || !accessToken) throw new Error("Missing ruleId or accessToken");
-      const { data: rule } = await supabase.from("automation_rules").select("meta_rule_id").eq("id", ruleId).single();
-      if (!rule?.meta_rule_id) {
-        return new Response(JSON.stringify({
-          success: false,
-          error: "Rule not synced to Meta"
-        }), {
-          headers: {
-            ...corsHeaders,
-            "Content-Type": "application/json"
-          }
-        });
-      }
-      const previewRes = await fetch(`https://graph.facebook.com/${META_API_VERSION}/${rule.meta_rule_id}/preview?access_token=${accessToken}`, {
-        method: "POST"
-      });
-      const previewData = await previewRes.json();
-      return new Response(JSON.stringify({
-        success: true,
-        preview: previewData
-      }), {
-        headers: {
-          ...corsHeaders,
-          "Content-Type": "application/json"
-        }
-      });
-    }
-    // ==========================================
-    // ACTION: EXECUTE_NOW
-    // ==========================================
-    if (action === "EXECUTE_NOW") {
-      if (!ruleId || !accessToken) throw new Error("Missing ruleId or accessToken");
-      const { data: rule } = await supabase.from("automation_rules").select("meta_rule_id").eq("id", ruleId).single();
-      if (!rule?.meta_rule_id) {
-        return new Response(JSON.stringify({
-          success: false,
-          error: "Rule not synced to Meta for manual execution"
-        }), {
-          headers: {
-            ...corsHeaders,
-            "Content-Type": "application/json"
-          }
-        });
-      }
-      const execRes = await fetch(`https://graph.facebook.com/${META_API_VERSION}/${rule.meta_rule_id}/execute?access_token=${accessToken}`, {
-        method: "POST"
-      });
-      const execData = await execRes.json();
-      // Log execution
-      await supabase.from("automation_rule_logs").insert({
-        rule_id: ruleId,
-        action_taken: "MANUAL_EXECUTE",
-        result: execData.success ? "SUCCESS" : "FAILED",
-        details: execData
-      });
-      // Update rule execution count
-      await supabase.from("automation_rules").update({
-        last_executed_at: new Date().toISOString(),
-        execution_count: supabase.raw("execution_count + 1")
-      }).eq("id", ruleId);
-      return new Response(JSON.stringify({
-        success: true,
-        execution: execData
-      }), {
-        headers: {
-          ...corsHeaders,
-          "Content-Type": "application/json"
-        }
-      });
-    }
-    // ==========================================
-    // ACTION: GET_HISTORY
-    // ==========================================
-    if (action === "GET_HISTORY") {
-      if (!ruleId) throw new Error("Missing ruleId");
-      const { data: logs, error } = await supabase.from("automation_rule_logs").select("*").eq("rule_id", ruleId).order("executed_at", {
-        ascending: false
-      }).limit(50);
-      if (error) throw error;
-      return new Response(JSON.stringify({
-        success: true,
-        logs
-      }), {
-        headers: {
-          ...corsHeaders,
-          "Content-Type": "application/json"
-        }
-      });
-    }
-    // ==========================================
-    // ACTION: SYNC_FROM_META
-    // ==========================================
-    if (action === "SYNC_FROM_META") {
-      if (!accountId || !accessToken) {
-        throw new Error("Missing accountId or accessToken for sync");
-      }
-      console.log(`🔄 [manage-ad-rules] Starting sync from Meta for account ${accountId}`);
-      // 1. Fetch all rules from Meta's adrules_library
-      const metaRes = await fetch(`https://graph.facebook.com/${META_API_VERSION}/${accountId}/adrules_library?access_token=${accessToken}&fields=id,name,status,evaluation_spec,execution_spec,schedule_spec`);
-      const metaData = await metaRes.json();
-      if (metaData.error) {
-        console.error(`❌ [manage-ad-rules] Meta fetch failed:`, metaData.error);
-        throw new Error(metaData.error.message);
-      }
-      const metaRules = metaData.data || [];
-      const metaRuleIds = metaRules.map((r)=>r.id);
-      console.log(`📥 [manage-ad-rules] Found ${metaRules.length} rules in Meta`);
-      // 2. Get local rules that have meta_rule_id
-      const { data: localRules, error: localError } = await supabase.from("automation_rules").select("id, meta_rule_id, status").eq("ad_account_id", accountId).not("meta_rule_id", "is", null);
-      if (localError) throw localError;
-      // 3. Mark rules as DELETED if they don't exist in Meta anymore
-      let deletedCount = 0;
-      let updatedCount = 0;
-      for (const localRule of localRules || []){
-        if (localRule.meta_rule_id && !metaRuleIds.includes(localRule.meta_rule_id)) {
-          // Rule was deleted in Meta, mark as DELETED locally
-          await supabase.from("automation_rules").update({
-            status: "DELETED",
-            last_synced_at: new Date().toISOString()
-          }).eq("id", localRule.id);
-          deletedCount++;
-          console.log(`🗑️ [manage-ad-rules] Marked rule ${localRule.id} as DELETED (not found in Meta)`);
-        }
-      }
-      // 4. Update status of existing rules from Meta
-      for (const metaRule of metaRules){
-        const localMatch = (localRules || []).find((l)=>l.meta_rule_id === metaRule.id);
-        if (localMatch) {
-          const newStatus = metaRule.status === "ENABLED" ? "ACTIVE" : "PAUSED";
-          if (localMatch.status !== newStatus && localMatch.status !== "DELETED") {
-            await supabase.from("automation_rules").update({
-              status: newStatus,
-              last_synced_at: new Date().toISOString()
-            }).eq("id", localMatch.id);
-            updatedCount++;
+        // Garante que a conta é do workspace antes de gravar.
+        const token = rd.rule_type === 'META_NATIVE' ? await tokenFor(body.accountId) : null
+
+        const { data: newRule, error: insertError } = await db
+          .from('automation_rules')
+          .insert({
+            workspace_id: ws,
+            ad_account_id: body.accountId,
+            name: rd.name,
+            description: rd.description || null,
+            status: 'ACTIVE',
+            rule_type: rd.rule_type || 'LOCAL',
+            trigger_type: rd.trigger_type || 'SCHEDULE',
+            schedule_spec: rd.schedule_spec || null,
+            evaluation_spec: rd.evaluation_spec,
+            execution_spec: rd.execution_spec,
+          })
+          .select()
+          .single()
+        if (insertError) throw new HttpError(500, 'Não foi possível criar a regra.')
+
+        if (token) {
+          try {
+            const meta = await graph<{ id: string }>(token, `${body.accountId}/adrules_library`, undefined, {
+              method: 'POST',
+              body: {
+                name: rd.name,
+                evaluation_spec: rd.evaluation_spec,
+                execution_spec: rd.execution_spec,
+                status: 'ENABLED',
+                ...(rd.schedule_spec ? { schedule_spec: rd.schedule_spec } : {}),
+              },
+            })
+            await db.from('automation_rules').update({ meta_rule_id: meta.id, last_synced_at: new Date().toISOString() }).eq('id', newRule.id)
+            newRule.meta_rule_id = meta.id
+          } catch (err) {
+            // Regra local fica criada; o erro da Meta fica registrado nela.
+            await db.from('automation_rules').update({ meta_sync_error: msg(err), last_synced_at: new Date().toISOString() }).eq('id', newRule.id)
+            newRule.meta_sync_error = msg(err)
           }
         }
+        return jsonResponse({ success: true, rule: newRule })
       }
-      console.log(`✅ [manage-ad-rules] Sync complete: ${deletedCount} deleted, ${updatedCount} updated`);
-      return new Response(JSON.stringify({
-        success: true,
-        sync: {
-          metaRulesCount: metaRules.length,
-          deletedCount,
-          updatedCount
+
+      case 'READ_ALL': {
+        if (!body.accountId) throw new HttpError(400, 'accountId é obrigatório.')
+        const { data: rules, error } = await db
+          .from('automation_rules')
+          .select('*')
+          .eq('workspace_id', ws)
+          .eq('ad_account_id', body.accountId)
+          .neq('status', 'DELETED')
+          .order('created_at', { ascending: false })
+        if (error) throw new HttpError(500, 'Não foi possível listar as regras.')
+        return jsonResponse({ success: true, rules })
+      }
+
+      case 'READ_ONE': {
+        const rule = await needRule()
+        const [{ data: full }, { data: logs }] = await Promise.all([
+          db.from('automation_rules').select('*').eq('id', rule.id).maybeSingle(),
+          db.from('automation_rule_logs').select('*').eq('rule_id', rule.id).order('executed_at', { ascending: false }).limit(10),
+        ])
+        return jsonResponse({ success: true, rule: full, logs: logs || [] })
+      }
+
+      case 'UPDATE': {
+        const rule = await needRule()
+        const rd = body.ruleData
+        if (!rd) throw new HttpError(400, 'ruleData é obrigatório.')
+        const { data: updatedRule, error } = await db
+          .from('automation_rules')
+          .update({
+            name: rd.name,
+            description: rd.description,
+            status: rd.status,
+            trigger_type: rd.trigger_type,
+            schedule_spec: rd.schedule_spec,
+            evaluation_spec: rd.evaluation_spec,
+            execution_spec: rd.execution_spec,
+          })
+          .eq('id', rule.id)
+          .select()
+          .single()
+        if (error) throw new HttpError(500, 'Não foi possível atualizar a regra.')
+        return jsonResponse({ success: true, rule: updatedRule })
+      }
+
+      case 'DELETE': {
+        const rule = await needRule()
+        let metaWarning: string | undefined
+        if (rule.meta_rule_id) {
+          try {
+            await graph(await tokenFor(rule.ad_account_id), rule.meta_rule_id, undefined, { method: 'DELETE' })
+          } catch (err) {
+            metaWarning = `Regra removida no sistema, mas não na Meta: ${msg(err)}`
+            console.error('[manage-ad-rules] falha ao apagar na Meta:', msg(err))
+          }
         }
-      }), {
-        headers: {
-          ...corsHeaders,
-          "Content-Type": "application/json"
+        const { error } = await db.from('automation_rules').update({ status: 'DELETED' }).eq('id', rule.id)
+        if (error) throw new HttpError(500, 'Não foi possível apagar a regra.')
+        return jsonResponse({ success: true, ...(metaWarning ? { meta_warning: metaWarning } : {}) })
+      }
+
+      case 'TOGGLE': {
+        const rule = await needRule()
+        const newStatus = rule.status === 'ACTIVE' ? 'PAUSED' : 'ACTIVE'
+        let metaWarning: string | undefined
+        if (rule.meta_rule_id) {
+          try {
+            await graph(await tokenFor(rule.ad_account_id), rule.meta_rule_id, undefined, {
+              method: 'POST',
+              body: { status: newStatus === 'ACTIVE' ? 'ENABLED' : 'DISABLED' },
+            })
+          } catch (err) {
+            metaWarning = `Status mudou no sistema, mas não na Meta: ${msg(err)}`
+            console.error('[manage-ad-rules] falha ao mudar status na Meta:', msg(err))
+          }
         }
-      });
+        const { data: updatedRule, error } = await db
+          .from('automation_rules')
+          .update({ status: newStatus })
+          .eq('id', rule.id)
+          .select()
+          .single()
+        if (error) throw new HttpError(500, 'Não foi possível atualizar a regra.')
+        return jsonResponse({ success: true, rule: updatedRule, ...(metaWarning ? { meta_warning: metaWarning } : {}) })
+      }
+
+      case 'PREVIEW': {
+        const rule = await needRule()
+        if (!rule.meta_rule_id) return jsonResponse({ success: false, error: 'Regra não sincronizada com a Meta.' })
+        const preview = await graph(await tokenFor(rule.ad_account_id), `${rule.meta_rule_id}/preview`, undefined, { method: 'POST' })
+        return jsonResponse({ success: true, preview })
+      }
+
+      case 'EXECUTE_NOW': {
+        const rule = await needRule()
+        if (!rule.meta_rule_id) return jsonResponse({ success: false, error: 'Regra não sincronizada com a Meta para execução manual.' })
+        const execData = await graph<{ success?: boolean }>(await tokenFor(rule.ad_account_id), `${rule.meta_rule_id}/execute`, undefined, { method: 'POST' })
+        await db.from('automation_rule_logs').insert({
+          rule_id: rule.id,
+          action_taken: 'MANUAL_EXECUTE',
+          result: execData.success ? 'SUCCESS' : 'FAILED',
+          details: execData,
+        })
+        await db
+          .from('automation_rules')
+          .update({ last_executed_at: new Date().toISOString(), execution_count: (rule.execution_count ?? 0) + 1 })
+          .eq('id', rule.id)
+        return jsonResponse({ success: true, execution: execData })
+      }
+
+      case 'GET_HISTORY': {
+        const rule = await needRule()
+        const { data: logs, error } = await db
+          .from('automation_rule_logs')
+          .select('*')
+          .eq('rule_id', rule.id)
+          .order('executed_at', { ascending: false })
+          .limit(50)
+        if (error) throw new HttpError(500, 'Não foi possível ler o histórico.')
+        return jsonResponse({ success: true, logs })
+      }
+
+      case 'SYNC_FROM_META': {
+        if (!body.accountId) throw new HttpError(400, 'accountId é obrigatório.')
+        const token = await tokenFor(body.accountId)
+        const meta = await graph<{ data?: { id: string; status?: string }[] }>(token, `${body.accountId}/adrules_library`, {
+          fields: 'id,name,status,evaluation_spec,execution_spec,schedule_spec',
+        })
+        const metaRules = meta.data ?? []
+        const metaIds = new Set(metaRules.map((r) => r.id))
+
+        const { data: localRules, error: localError } = await db
+          .from('automation_rules')
+          .select('id, meta_rule_id, status')
+          .eq('workspace_id', ws)
+          .eq('ad_account_id', body.accountId)
+          .not('meta_rule_id', 'is', null)
+        if (localError) throw new HttpError(500, 'Não foi possível ler as regras locais.')
+
+        const now = new Date().toISOString()
+        let deletedCount = 0
+        let updatedCount = 0
+        for (const local of (localRules ?? []) as { id: string; meta_rule_id: string; status: string }[]) {
+          if (!metaIds.has(local.meta_rule_id)) {
+            await db.from('automation_rules').update({ status: 'DELETED', last_synced_at: now }).eq('id', local.id)
+            deletedCount++
+            continue
+          }
+          const metaRule = metaRules.find((m) => m.id === local.meta_rule_id)!
+          const newStatus = metaRule.status === 'ENABLED' ? 'ACTIVE' : 'PAUSED'
+          if (local.status !== newStatus && local.status !== 'DELETED') {
+            await db.from('automation_rules').update({ status: newStatus, last_synced_at: now }).eq('id', local.id)
+            updatedCount++
+          }
+        }
+        return jsonResponse({ success: true, sync: { metaRulesCount: metaRules.length, deletedCount, updatedCount } })
+      }
     }
-    throw new Error(`Unknown action: ${action}`);
-  } catch (error) {
-    console.error("❌ [manage-ad-rules] Error:", error);
-    return new Response(JSON.stringify({
-      success: false,
-      error: error.message
-    }), {
-      status: 400,
-      headers: {
-        ...corsHeaders,
-        "Content-Type": "application/json"
-      }
-    });
+  } catch (err) {
+    return errorResponse(err, 'manage-ad-rules')
   }
-}));
+}))

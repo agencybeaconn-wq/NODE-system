@@ -1,64 +1,42 @@
-import { instrument } from "../_shared/logger.ts";
-import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
-import { corsHeaders } from '../_shared/cors.ts'
+// Edge function: list-pixels
+// Lista os pixels de uma conta de anúncio. Exige login da agência; o token é o
+// do perfil dono da conta (resolvido em _shared/meta.ts), nunca vem do body.
+import { instrument } from '../_shared/logger.ts'
+import { z } from 'https://esm.sh/zod@3.25.76'
+import {
+  createAdminClient,
+  errorResponse,
+  getAccountToken,
+  graph,
+  handleCors,
+  jsonResponse,
+  metaZ,
+  parseBody,
+  requireAgency,
+} from '../_shared/meta.ts'
 
-// @ts-ignore
-Deno.serve(instrument("list-pixels", async (req: Request) => {
-    if (req.method === 'OPTIONS') {
-        return new Response('ok', { headers: corsHeaders })
-    }
+const bodySchema = z.object({
+  accountId: metaZ.actId,
+  workspace_id: metaZ.uuid.nullish(),
+})
 
-    try {
-        const supabase = createClient(
-            // @ts-ignore
-            Deno.env.get('SUPABASE_URL') ?? '',
-            // @ts-ignore
-            Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? ''
-        )
+Deno.serve(instrument('list-pixels', async (req: Request) => {
+  const pre = handleCors(req)
+  if (pre) return pre
 
-        const { accountId } = await req.json()
+  try {
+    const admin = createAdminClient()
+    const body = await parseBody(req, bodySchema)
+    const ctx = await requireAgency(req, admin, { workspaceId: body.workspace_id })
+    const { token } = await getAccountToken(admin, ctx.workspaceId, body.accountId)
 
-        if (!accountId) {
-            throw new Error('Missing account ID')
-        }
-
-        // Lookup ad_accounts to get Meta ID and Token
-        const { data: account, error: accountError } = await supabase
-            .from('ad_accounts')
-            .select('account_id, access_token')
-            .eq('id', accountId)
-            .single()
-
-        if (accountError || !account) {
-            throw new Error('Conta não encontrada ou sem permissão')
-        }
-
-        // Fetch Pixels from Meta
-        // Use account specific token if available, otherwise fallback (which is what we saved)
-        if (!account.access_token) {
-            throw new Error('Conta sem token de acesso');
-        }
-
-        const url = `https://graph.facebook.com/v18.0/${account.account_id}/ads_pixels?fields=id,name&access_token=${account.access_token}`
-
-        const resp = await fetch(url)
-        const data = await resp.json()
-
-        if (data.error) {
-            throw new Error(data.error.message)
-        }
-
-        const pixels = data.data || []
-
-        return new Response(
-            JSON.stringify({ pixels }),
-            { headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-        )
-
-    } catch (error: any) {
-        return new Response(
-            JSON.stringify({ error: error.message }),
-            { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-        )
-    }
-}));
+    const res = await graph<{ data?: { id: string; name: string }[] }>(
+      token,
+      `${body.accountId}/adspixels`,
+      { fields: 'id,name', limit: 100 },
+    )
+    return jsonResponse({ pixels: res.data ?? [] })
+  } catch (err) {
+    return errorResponse(err, 'list-pixels')
+  }
+}))

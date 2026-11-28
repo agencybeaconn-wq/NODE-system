@@ -1,316 +1,226 @@
-// @ts-expect-error - Deno import
-const corsHeaders = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type'
-};
-// @ts-expect-error - Deno global
-import { instrument } from "../_shared/logger.ts";
-Deno.serve(instrument("manage-meta-assets", async (req)=>{
-  // Handle CORS preflight requests
-  if (req.method === 'OPTIONS') {
-    return new Response('ok', {
-      headers: corsHeaders
-    });
+// Edge function: manage-meta-assets
+// Biblioteca de criativos de uma conta: lista imagens/vídeos (paginado), envia
+// imagem, lista páginas e pixels. Aceita JSON ou multipart/form-data.
+// Exige login da agência (UPLOAD bloqueia perfil restrito); o token é o do
+// perfil dono da conta (_shared/meta.ts), nunca vem do body.
+import { instrument } from '../_shared/logger.ts'
+import { z } from 'https://esm.sh/zod@3.25.76'
+import {
+  createAdminClient,
+  errorResponse,
+  getAccountToken,
+  graph,
+  handleCors,
+  HttpError,
+  jsonResponse,
+  metaZ,
+  requireAgency,
+} from '../_shared/meta.ts'
+
+// Cursor da Graph é base64url; nada além disso entra na URL.
+const cursor = z.string().regex(/^[A-Za-z0-9_\-=]{1,512}$/).nullish()
+
+const bodySchema = z.object({
+  accountId: metaZ.actId,
+  action: z.enum(['LIST', 'UPLOAD', 'getAdIdentities', 'getAccountPixels'], { errorMap: () => ({ message: 'Ação inválida.' }) }),
+  limit: z.coerce.number().int().min(1).max(500).default(100),
+  type: z.string().transform((t) => t.toUpperCase()).pipe(z.enum(['ALL', 'IMAGE', 'VIDEO'])).nullish(),
+  cursors: z.object({ images: cursor, videos: cursor }).partial().nullish(),
+  // Base64 da imagem (~ até 30 MB de arquivo).
+  fileData: z.string().max(40_000_000).nullish(),
+  fileName: z.string().max(255).nullish(),
+  workspace_id: metaZ.uuid.nullish(),
+})
+
+type Body = z.output<typeof bodySchema>
+
+function toBase64(bytes: Uint8Array): string {
+  let binary = ''
+  for (let i = 0; i < bytes.byteLength; i++) binary += String.fromCharCode(bytes[i])
+  return btoa(binary)
+}
+
+/** Lê JSON ou multipart e valida no mesmo schema. */
+async function readBody(req: Request): Promise<Body> {
+  const contentType = req.headers.get('content-type') || ''
+  let raw: Record<string, unknown>
+  if (contentType.includes('application/json')) {
+    try {
+      raw = await req.json()
+    } catch {
+      throw new HttpError(400, 'Corpo da requisição precisa ser JSON válido.')
+    }
+  } else if (contentType.includes('multipart/form-data')) {
+    const form = await req.formData()
+    raw = {}
+    for (const key of ['accountId', 'action', 'limit', 'type', 'workspace_id']) {
+      const v = form.get(key)
+      if (typeof v === 'string' && v !== '') raw[key] = v
+    }
+    const cursorsStr = form.get('cursors')
+    if (typeof cursorsStr === 'string') {
+      try {
+        raw.cursors = JSON.parse(cursorsStr)
+      } catch {
+        raw.cursors = {}
+      }
+    }
+    const file = form.get('file')
+    if (file instanceof File) {
+      raw.fileName = file.name
+      raw.fileData = toBase64(new Uint8Array(await file.arrayBuffer()))
+    }
+  } else {
+    throw new HttpError(415, 'Content-Type não suportado. Use application/json ou multipart/form-data.')
   }
+  const parsed = bodySchema.safeParse(raw)
+  if (!parsed.success) throw new HttpError(400, 'Dados inválidos na requisição.', parsed.error.flatten())
+  return parsed.data
+}
+
+interface MetaImage {
+  hash: string
+  name?: string
+  url?: string
+  url_128?: string
+  status?: { status?: string } | string
+  created_time?: string
+}
+
+interface MetaVideo {
+  id: string
+  title?: string
+  source?: string
+  picture?: string
+  thumbnails?: { data?: { uri?: string }[] }
+  status?: { video_status?: string }
+  length?: number
+  created_time?: string
+}
+
+interface Paging {
+  next?: string
+  cursors?: { after?: string }
+}
+
+Deno.serve(instrument('manage-meta-assets', async (req: Request) => {
+  const pre = handleCors(req)
+  if (pre) return pre
+
   try {
-    // Check Content-Type to decide how to parse
-    const contentType = req.headers.get('content-type') || '';
-    let accountId, action, accessToken, fileData, fileName, limit, type, cursors;
-    if (contentType.includes('application/json')) {
-      const body = await req.json();
-      accountId = body.accountId;
-      action = body.action;
-      accessToken = body.accessToken;
-      fileData = body.fileData // Base64 string for upload
-      ;
-      fileName = body.fileName;
-      limit = body.limit || 100 // Default to 100 if not provided
-      ;
-      type = body.type;
-      cursors = body.cursors;
-    } else if (contentType.includes('multipart/form-data')) {
-      const formData = await req.formData();
-      accountId = formData.get('accountId');
-      action = formData.get('action');
-      accessToken = formData.get('accessToken');
-      const file = formData.get('file');
-      limit = formData.get('limit') || 100;
-      type = formData.get('type');
-      const cursorsStr = formData.get('cursors');
-      if (typeof cursorsStr === 'string') {
-        try {
-          cursors = JSON.parse(cursorsStr);
-        } catch (e) {
-          cursors = {};
+    const admin = createAdminClient()
+    const body = await readBody(req)
+    const ctx = await requireAgency(req, admin, { write: body.action === 'UPLOAD', workspaceId: body.workspace_id })
+    const { token } = await getAccountToken(admin, ctx.workspaceId, body.accountId)
+    const act = body.accountId
+
+    if (body.action === 'LIST') {
+      const reqType = body.type ?? 'ALL'
+      const limit = body.limit
+      const cursors = body.cursors ?? {}
+
+      const imagesReq = reqType === 'ALL' || reqType === 'IMAGE'
+        ? graph<{ data?: MetaImage[]; paging?: Paging }>(token, `${act}/adimages`, {
+          fields: 'hash,name,url,url_128,status,created_time',
+          limit,
+          after: cursors.images ?? undefined,
+        })
+        : Promise.resolve(null)
+      // Falha nos vídeos não derruba a lista de imagens (como antes).
+      const videosReq = reqType === 'ALL' || reqType === 'VIDEO'
+        ? graph<{ data?: MetaVideo[]; paging?: Paging }>(token, `${act}/advideos`, {
+          fields: 'id,title,source,picture,thumbnails,status,length,created_time',
+          limit,
+          after: cursors.videos ?? undefined,
+        }).catch((err) => {
+          console.error('[manage-meta-assets] vídeos falharam:', err instanceof Error ? err.message : String(err))
+          return null
+        })
+        : Promise.resolve(null)
+      const [images, videos] = await Promise.all([imagesReq, videosReq])
+
+      const normalizedVideos = (videos?.data ?? []).map((vid) => {
+        const thumbs = vid.thumbnails?.data ?? []
+        return {
+          id: vid.id,
+          type: 'VIDEO',
+          name: vid.title || `Video ${vid.id}`,
+          url: vid.source,
+          thumbnail: thumbs[thumbs.length - 1]?.uri || vid.picture,
+          hash: null,
+          status: vid.status?.video_status || 'READY',
+          duration: vid.length,
+          created_time: vid.created_time,
         }
-      }
-      if (file instanceof File) {
-        fileName = file.name;
-        // Convert File to Base64
-        const buffer = await file.arrayBuffer();
-        const bytes = new Uint8Array(buffer);
-        let binary = '';
-        for(let i = 0; i < bytes.byteLength; i++){
-          binary += String.fromCharCode(bytes[i]);
-        }
-        fileData = btoa(binary);
-      }
-    } else {
-      throw new Error('Content-Type not supported. Use application/json or multipart/form-data');
-    }
-    if (!accountId || !action || !accessToken) {
-      console.error('❌ [ASSETS] Missing fields:', {
-        accountId,
-        action,
-        accessToken: accessToken ? 'PRESENT' : 'MISSING'
-      });
-      throw new Error('Missing required fields: accountId, action, accessToken');
-    }
-    // Ensure 'act_' prefix
-    if (!accountId.startsWith('act_')) {
-      accountId = `act_${accountId}`;
-    }
-    console.log(`🔧 [ASSETS] Processing action: ${action} for account: ${accountId} with limit: ${limit}`);
-    const baseUrl = `https://graph.facebook.com/v24.0/${accountId}`;
-    if (action === 'LIST') {
-      const reqType = (type || 'ALL').toUpperCase(); // ALL, IMAGE, VIDEO
-      const reqCursors = cursors || {}; // { images: 'after_cursor', videos: 'after_cursor' }
-      console.log(`🔍 [ASSETS] Listing assets for ${accountId} - Type: ${reqType} - Limit: ${limit}`);
-      let imagesUrl = null;
-      let videosUrl = null;
-      // Constuct URLs based on Type
-      if (reqType === 'ALL' || reqType === 'IMAGE') {
-        const afterCursor = reqCursors.images ? `&after=${reqCursors.images}` : '';
-        imagesUrl = `${baseUrl}/adimages?fields=hash,name,url,url_128,status,created_time&limit=${limit}${afterCursor}&access_token=${accessToken}`;
-      }
-      if (reqType === 'ALL' || reqType === 'VIDEO') {
-        const afterCursor = reqCursors.videos ? `&after=${reqCursors.videos}` : '';
-        videosUrl = `${baseUrl}/advideos?fields=id,title,source,picture,thumbnails,status,length,created_time&limit=${limit}${afterCursor}&access_token=${accessToken}`;
-      }
-      // Fetch Data Concurrently
-      const [imagesRes, videosRes] = await Promise.all([
-        imagesUrl ? fetch(imagesUrl) : Promise.resolve(null),
-        videosUrl ? fetch(videosUrl) : Promise.resolve(null)
-      ]);
-      // Process Images
-      let imagesData = [];
-      let imagesPaging = null;
-      if (imagesRes) {
-        if (!imagesRes.ok) throw new Error(`Meta API Error (Images): ${await imagesRes.text()}`);
-        const json = await imagesRes.json();
-        if (json.error) throw new Error(`Meta API Error (Images): ${json.error.message}`);
-        imagesData = json.data || [];
-        imagesPaging = json.paging;
-      }
-      // Process Videos
-      let videosData = [];
-      let videosPaging = null;
-      if (videosRes) {
-        // 🔍 DEBUG: Log video response status
-        console.log(`🎬 [ASSETS] Videos API Response: status=${videosRes.status}, ok=${videosRes.ok}`);
-        if (videosRes.ok) {
-          const json = await videosRes.json();
-          console.log(`🎬 [ASSETS] Videos API returned ${json.data?.length || 0} videos`);
-          if (!json.error) {
-            videosData = json.data || [];
-            videosPaging = json.paging;
-          } else {
-            console.error(`🎬 [ASSETS] Videos API Error:`, json.error);
-          }
-        } else {
-          // Log the error if videos API fails
-          const errorText = await videosRes.text();
-          console.error(`🎬 [ASSETS] Videos API Failed: ${errorText}`);
-        }
-      } else {
-        console.log(`🎬 [ASSETS] No videos URL was constructed (type filter may exclude videos)`);
-      }
-      // Normalize Data
-      const normalizedImages = imagesData.map((img)=>({
+      })
+      // Imagem que é miniatura de vídeo é duplicata: sai da lista.
+      const videoThumbs = new Set(normalizedVideos.map((v) => v.thumbnail).filter(Boolean))
+      const normalizedImages = (images?.data ?? [])
+        .map((img) => ({
           id: img.hash,
           type: 'IMAGE',
           name: img.name || img.hash,
           url: img.url,
           thumbnail: img.url_128 || img.url,
           hash: img.hash,
-          status: img.status?.status || 'ACTIVE',
-          created_time: img.created_time
-        }));
-      const normalizedVideos = videosData.map((vid)=>{
-        let thumbnail = vid.picture;
-        if (vid.thumbnails?.data?.length > 0) {
-          thumbnail = vid.thumbnails.data[vid.thumbnails.data.length - 1]?.uri || vid.picture;
-        }
-        return {
-          id: vid.id,
-          type: 'VIDEO',
-          name: vid.title || `Video ${vid.id}`,
-          url: vid.source,
-          thumbnail: thumbnail,
-          hash: null,
-          status: vid.status?.video_status || 'READY',
-          duration: vid.length,
-          created_time: vid.created_time
-        };
-      });
-      // Combine and Sort
-      // 🔧 FIX: Deduplicate images that are video thumbnails
-      // Get all video thumbnail URLs to filter duplicates
-      const videoThumbnailUrls = new Set();
-      normalizedVideos.forEach((vid)=>{
-        if (vid.thumbnail) videoThumbnailUrls.add(vid.thumbnail);
-      });
-      // Filter out images that are video thumbnails (duplicate detection)
-      const dedupedImages = normalizedImages.filter((img)=>{
-        // If the image URL matches a video thumbnail URL, it's a duplicate
-        if (videoThumbnailUrls.has(img.url) || videoThumbnailUrls.has(img.thumbnail)) {
-          console.log(`🗑️ [ASSETS] Filtering out duplicate image: ${img.name} (matches video thumbnail)`);
-          return false;
-        }
-        return true;
-      });
-      let allAssets = [
-        ...dedupedImages,
-        ...normalizedVideos
-      ].sort((a, b)=>{
-        const dateA = a.created_time ? new Date(a.created_time).getTime() : 0;
-        const dateB = b.created_time ? new Date(b.created_time).getTime() : 0;
-        return dateB - dateA;
-      });
-      // Apply limit to the combined results
-      // When type is ALL, we fetch 'limit' from both images AND videos, so we need to slice
-      const hasMoreAfterSlice = allAssets.length > limit;
-      if (reqType === 'ALL' && allAssets.length > limit) {
-        allAssets = allAssets.slice(0, limit);
-      }
-      // Determine if there's a next page
-      // Either the API says there's more, or we had to slice the results
-      const hasNextPage = !!(imagesPaging?.next || videosPaging?.next || hasMoreAfterSlice);
-      return new Response(JSON.stringify({
+          status: (typeof img.status === 'object' ? img.status?.status : undefined) || 'ACTIVE',
+          created_time: img.created_time,
+        }))
+        .filter((img) => !videoThumbs.has(img.url) && !videoThumbs.has(img.thumbnail))
+
+      let allAssets = [...normalizedImages, ...normalizedVideos].sort((a, b) => {
+        const da = a.created_time ? new Date(a.created_time).getTime() : 0
+        const db = b.created_time ? new Date(b.created_time).getTime() : 0
+        return db - da
+      })
+      // Com ALL vêm `limit` de cada tipo: corta no total.
+      const hasMoreAfterSlice = allAssets.length > limit
+      if (reqType === 'ALL' && hasMoreAfterSlice) allAssets = allAssets.slice(0, limit)
+
+      return jsonResponse({
         data: allAssets,
         paging: {
           cursors: {
-            images: imagesPaging?.cursors?.after || null,
-            videos: videosPaging?.cursors?.after || null
+            images: images?.paging?.cursors?.after || null,
+            videos: videos?.paging?.cursors?.after || null,
           },
-          next: hasNextPage
-        }
-      }), {
-        headers: {
-          ...corsHeaders,
-          'Content-Type': 'application/json'
-        }
-      });
-    } else if (action === 'UPLOAD') {
-      console.log(`⬆️ [ASSETS] Uploading asset to ${accountId}`);
-      if (!fileData) {
-        throw new Error('Missing file data for upload');
-      }
-      // Only supporting Images for now as per requirement "Action 'UPLOAD' (Imagens)"
-      // For videos, it's a more complex chunked upload process usually.
-      const uploadUrl = `${baseUrl}/adimages`;
-      const params = new URLSearchParams();
-      params.append('access_token', accessToken);
-      params.append('bytes', fileData) // Base64 encoded image
-      ;
-      if (fileName) {
-        params.append('name', fileName);
-      }
-      // Meta Graph API expects 'bytes' parameter for direct upload
-      const res = await fetch(uploadUrl, {
-        method: 'POST',
-        body: params
-      });
-      const json = await res.json();
-      if (json.error) {
-        console.error('Meta Upload Error:', json.error);
-        throw new Error(`Meta API Upload Error: ${json.error.message}`);
-      }
-      // Success response: { images: { "filename": { hash: "...", url: "..." } } }
-      // The key is the filename or "bytes" if not provided.
-      const resultKey = Object.keys(json.images || {})[0];
-      const imageData = json.images?.[resultKey];
-      if (!imageData) {
-        throw new Error('Upload successful but no image data returned');
-      }
-      return new Response(JSON.stringify({
-        success: true,
-        data: {
-          id: imageData.hash,
-          hash: imageData.hash,
-          url: imageData.url,
-          name: fileName || imageData.hash
-        }
-      }), {
-        headers: {
-          ...corsHeaders,
-          'Content-Type': 'application/json'
-        }
-      });
-    } else if (action === 'getAdIdentities') {
-      // Fetch Facebook Pages linked to the ad account
-      console.log(`📄 [ASSETS] Fetching ad identities (pages) for ${accountId}`);
-      // First, get the business ID or user pages
-      const pagesUrl = `https://graph.facebook.com/v24.0/me/accounts?fields=id,name,access_token,picture&access_token=${accessToken}`;
-      console.log(`🔗 [ASSETS] Fetching pages from: ${pagesUrl.replace(accessToken, 'HIDDEN')}`);
-      const pagesRes = await fetch(pagesUrl);
-      const pagesJson = await pagesRes.json();
-      if (pagesJson.error) {
-        console.error(`❌ [ASSETS] Meta API Error (Pages):`, pagesJson.error);
-        throw new Error(`Meta API Error: ${pagesJson.error.message}`);
-      }
-      const pages = pagesJson.data || [];
-      console.log(`✅ [ASSETS] Found ${pages.length} pages`);
-      return new Response(JSON.stringify({
-        pages: pages.map((p)=>({
-            id: p.id,
-            name: p.name,
-            picture: p.picture?.data?.url
-          }))
-      }), {
-        headers: {
-          ...corsHeaders,
-          'Content-Type': 'application/json'
-        }
-      });
-    } else if (action === 'getAccountPixels') {
-      // Fetch pixels for the ad account
-      console.log(`🔗 [ASSETS] Fetching pixels for ${accountId}`);
-      const pixelsUrl = `${baseUrl}/adspixels?fields=id,name,code,last_fired_time&access_token=${accessToken}`;
-      console.log(`🔗 [ASSETS] Fetching pixels from: ${pixelsUrl.replace(accessToken, 'HIDDEN')}`);
-      const pixelsRes = await fetch(pixelsUrl);
-      const pixelsJson = await pixelsRes.json();
-      if (pixelsJson.error) {
-        console.error(`❌ [ASSETS] Meta API Error (Pixels):`, pixelsJson.error);
-        throw new Error(`Meta API Error: ${pixelsJson.error.message}`);
-      }
-      const pixels = pixelsJson.data || [];
-      console.log(`✅ [ASSETS] Found ${pixels.length} pixels`);
-      return new Response(JSON.stringify({
-        pixels: pixels.map((p)=>({
-            id: p.id,
-            name: p.name
-          }))
-      }), {
-        headers: {
-          ...corsHeaders,
-          'Content-Type': 'application/json'
-        }
-      });
-    } else {
-      throw new Error(`Invalid action: ${action}`);
+          next: !!(images?.paging?.next || videos?.paging?.next || hasMoreAfterSlice),
+        },
+      })
     }
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  } catch (error) {
-    console.error('❌ [ASSETS] Error:', error);
-    return new Response(JSON.stringify({
-      error: error.message || 'Unknown error'
-    }), {
-      status: 400,
-      headers: {
-        ...corsHeaders,
-        'Content-Type': 'application/json'
-      }
-    });
+
+    if (body.action === 'UPLOAD') {
+      if (!body.fileData) throw new HttpError(400, 'Arquivo ausente para upload.')
+      const json = await graph<{ images?: Record<string, { hash: string; url: string }> }>(token, `${act}/adimages`, undefined, {
+        method: 'POST',
+        body: { bytes: body.fileData, ...(body.fileName ? { name: body.fileName } : {}) },
+        timeoutMs: 120_000,
+      })
+      const imageData = Object.values(json.images ?? {})[0]
+      if (!imageData) throw new HttpError(502, 'A Meta não devolveu a imagem enviada.')
+      return jsonResponse({
+        success: true,
+        data: { id: imageData.hash, hash: imageData.hash, url: imageData.url, name: body.fileName || imageData.hash },
+      })
+    }
+
+    if (body.action === 'getAdIdentities') {
+      // Token de página nunca é pedido nem devolvido.
+      const pages = await graph<{ data?: { id: string; name?: string; picture?: { data?: { url?: string } } }[] }>(
+        token,
+        'me/accounts',
+        { fields: 'id,name,picture' },
+      )
+      return jsonResponse({
+        pages: (pages.data ?? []).map((p) => ({ id: p.id, name: p.name, picture: p.picture?.data?.url })),
+      })
+    }
+
+    const pixels = await graph<{ data?: { id: string; name?: string }[] }>(token, `${act}/adspixels`, {
+      fields: 'id,name,code,last_fired_time',
+    })
+    return jsonResponse({ pixels: (pixels.data ?? []).map((p) => ({ id: p.id, name: p.name })) })
+  } catch (err) {
+    return errorResponse(err, 'manage-meta-assets')
   }
-}));
+}))

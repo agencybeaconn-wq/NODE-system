@@ -885,42 +885,56 @@ export type Database = {
       }
       ad_accounts: {
         Row: {
-          access_token: string | null
-          account_id: string | null
+          account_id: string
+          account_status: number | null
           business_id: string | null
+          business_name: string | null
+          connection_id: string | null
           created_at: string
           currency: string | null
           id: string
+          last_seen_at: string | null
           name: string | null
           status: string | null
-          user_id: string | null
-          workspace_id: string | null
+          workspace_id: string
         }
         Insert: {
-          access_token?: string | null
-          account_id?: string | null
+          account_id: string
+          account_status?: number | null
           business_id?: string | null
+          business_name?: string | null
+          connection_id?: string | null
           created_at?: string
           currency?: string | null
           id?: string
+          last_seen_at?: string | null
           name?: string | null
           status?: string | null
-          user_id?: string | null
-          workspace_id?: string | null
+          workspace_id: string
         }
         Update: {
-          access_token?: string | null
-          account_id?: string | null
+          account_id?: string
+          account_status?: number | null
           business_id?: string | null
+          business_name?: string | null
+          connection_id?: string | null
           created_at?: string
           currency?: string | null
           id?: string
+          last_seen_at?: string | null
           name?: string | null
           status?: string | null
-          user_id?: string | null
-          workspace_id?: string | null
+          workspace_id?: string
         }
-        Relationships: []
+        Relationships: [
+          {
+            foreignKeyName: "ad_accounts_connection_id_fkey"
+            columns: ["connection_id"]
+            isOneToOne: false
+            referencedRelation: "fb_connections"
+            referencedColumns: ["id"]
+          },
+        ]
       }
       agency_access_levels: {
         Row: {

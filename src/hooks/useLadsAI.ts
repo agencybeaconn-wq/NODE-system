@@ -165,38 +165,14 @@ export function useLadsAI(options?: UseLadsAIOptions) {
     setIsLoading(true);
 
     try {
-      // Se accountId não foi fornecido, tentar obter do localStorage ou Supabase
-      let finalAccountId = accountId;
-
-      if (!finalAccountId) {
-        const savedAccountId = localStorage.getItem('selectedAccountId');
-        if (savedAccountId) {
-          finalAccountId = savedAccountId;
-        } else {
-          const { data: { user } } = await supabase.auth.getUser();
-          if (user) {
-            const { data: accounts } = await supabase
-              .from('ad_accounts')
-              .select('id')
-              .eq('user_id', user.id)
-              .eq('status', 'ACTIVE')
-              .order('updated_at', { ascending: false })
-              .limit(1);
-
-            if (accounts && accounts.length > 0) {
-              finalAccountId = accounts[0].id;
-              localStorage.setItem('selectedAccountId', finalAccountId);
-            }
-          }
-        }
-      }
-
-      // Make API call with retry logic
+      // Sem conta selecionada não se adivinha uma: a IA cria campanha na conta
+      // recebida, e chutar a conta errada mexeria em outra loja. O lads-brain
+      // responde 400 pedindo para selecionar a conta.
       const result = await makeAPICall(
         message,
         conversationHistory,
         campaignData,
-        finalAccountId || null,
+        accountId || null,
         activeDraftCard || false,
         accountDefaults || null // 🆕 Pass to internal function
       );

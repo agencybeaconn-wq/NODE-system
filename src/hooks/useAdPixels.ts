@@ -1,5 +1,6 @@
 import { useQuery } from '@tanstack/react-query';
 import { supabase } from "@/integrations/supabase/client";
+import { getEdgeErrorMessage } from "@/lib/edgeError";
 
 export interface Pixel {
     id: string;
@@ -12,42 +13,19 @@ export function useAdPixels(accountId?: string) {
         queryFn: async () => {
             if (!accountId) return [];
 
-            // Get access token for the account
-            const { data: accountData } = await supabase
-                .from('ad_accounts')
-                .select('access_token')
-                .eq('id', accountId)
-                .maybeSingle();
+            // Edge list-pixels: o token Meta é resolvido no servidor pela conta.
+            const { data, error } = await supabase.functions.invoke('list-pixels', {
+                body: { accountId }
+            });
 
-            if (!accountData?.access_token) {
-                console.warn('[useAdPixels] No access token found for account:', accountId);
-                return [];
-            }
+            if (error) throw new Error(await getEdgeErrorMessage(error, error.message));
+            if (data?.error) throw new Error(data.error);
 
-            // Format account ID for Meta API
-            const apiAccountId = accountId.startsWith('act_') ? accountId : `act_${accountId}`;
-
-            // Fetch pixels from Meta API
-            const response = await fetch(
-                `https://graph.facebook.com/v24.0/${apiAccountId}/adspixels?fields=id,name&access_token=${accountData.access_token}`
-            );
-
-            if (!response.ok) {
-                const errorData = await response.json();
-                console.error('[useAdPixels] Meta API error:', errorData);
-                throw new Error(errorData.error?.message || 'Failed to fetch pixels');
-            }
-
-            const data = await response.json();
-            
-            if (data.data && Array.isArray(data.data)) {
-                return data.data.map((pixel: any) => ({
-                    id: pixel.id,
-                    name: pixel.name || `Pixel ${pixel.id}`
-                })) as Pixel[];
-            }
-
-            return [];
+            const pixels: Array<{ id: string; name?: string }> = Array.isArray(data?.pixels) ? data.pixels : [];
+            return pixels.map((pixel) => ({
+                id: pixel.id,
+                name: pixel.name || `Pixel ${pixel.id}`
+            })) as Pixel[];
         },
         enabled: !!accountId,
         staleTime: 1000 * 60 * 5, // 5 minutes cache
@@ -60,4 +38,3 @@ export function useAdPixels(accountId?: string) {
         error: error ? (error as Error).message : null
     };
 }
-

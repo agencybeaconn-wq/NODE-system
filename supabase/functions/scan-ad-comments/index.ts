@@ -1,450 +1,274 @@
-// @ts-ignore
-// Version: 2.0.0 - Fixed to use ad_accounts.access_token directly (2024-12-31)
-import { instrument } from "../_shared/logger.ts";
-import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
-// @ts-ignore
-import { createClient } from "https://esm.sh/@supabase/supabase-js@2.7.1";
-const corsHeaders = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type"
-};
-const META_API_VERSION = "v24.0";
-serve(instrument("scan-ad-comments", async (req)=>{
-  if (req.method === "OPTIONS") {
-    return new Response("ok", {
-      headers: corsHeaders
-    });
-  }
+// Edge function: scan-ad-comments
+// Varre os anúncios ativos de uma conta e lista os comentários sem resposta da
+// página, priorizando perguntas e negativos, e gera insights.
+// Exige login da agência. O token é o do perfil dono da conta (_shared/meta.ts);
+// fbConnectionId do body é ignorado (sem escolher outro perfil). Os comentários
+// são lidos com o token da página dona do post, que nunca sai daqui.
+import { instrument } from '../_shared/logger.ts'
+import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
+import { z } from 'https://esm.sh/zod@3.25.76'
+import {
+  createAdminClient,
+  errorResponse,
+  getAccountToken,
+  graph,
+  graphPaged,
+  handleCors,
+  jsonResponse,
+  MetaGraphError,
+  metaZ,
+  parseBody,
+  requireAgency,
+} from '../_shared/meta.ts'
+
+const bodySchema = z.object({
+  adAccountId: metaZ.actId,
+  limit: z.coerce.number().int().min(1).max(100).default(25),
+  workspace_id: metaZ.uuid.nullish(),
+})
+
+const POSITIVE = ['ótimo', 'excelente', 'maravilhoso', 'perfeito', 'amei', 'adorei', 'parabéns', 'recomendo', 'top', 'incrível', 'bom', 'boa', 'legal', 'love', 'great', 'amazing', 'awesome', 'obrigado', 'obrigada', 'show', '❤️', '👏', '🔥', '💪', 'quero', 'como faço', 'interessado', 'qual o preço', 'quanto custa']
+const NEGATIVE = ['ruim', 'péssimo', 'horrível', 'caro', 'decepcionado', 'nunca', 'golpe', 'fraude', 'scam', 'fake', 'não comprem', 'não recomendo', 'bad', 'terrible', 'worst', 'mentira', 'enganação', 'demora', 'atraso', 'não entregou', 'não chegou', 'roubou', 'furada']
+const QUESTION = ['?', 'como', 'quanto', 'qual', 'onde', 'quando', 'quero', 'gostaria', 'preciso', 'procuro', 'pix', 'whatsapp', 'telefone', 'encomenda', 'entrega', 'frete', 'prazo', 'tamanho', 'cor', 'disponível', 'tem']
+
+function analyzeSentiment(text: string): 'positive' | 'negative' | 'neutral' {
+  const t = text.toLowerCase()
+  if (NEGATIVE.some((w) => t.includes(w))) return 'negative'
+  return POSITIVE.some((w) => t.includes(w)) ? 'positive' : 'neutral'
+}
+
+const needsReply = (text: string) => QUESTION.some((w) => text.toLowerCase().includes(w))
+
+interface MetaComment {
+  id: string
+  message?: string
+  from?: { id?: string; name?: string }
+  created_time: string
+  like_count?: number
+  comment_count?: number
+  is_hidden?: boolean
+  comments?: { data?: { from?: { id?: string } }[] }
+}
+
+interface UnansweredRow {
+  id: string
+  message?: string
+  from?: { id?: string; name?: string }
+  created_time: string
+  like_count?: number
+  comment_count?: number
+  is_hidden?: boolean
+  sentiment: 'positive' | 'negative' | 'neutral'
+  has_reply: false
+  ad_id: string
+  ad_name?: string
+  campaign_id?: string
+  campaign_name?: string
+  post_id: string
+}
+
+interface MetaAd {
+  id: string
+  name?: string
+  campaign?: { id?: string; name?: string }
+  creative?: { effective_object_story_id?: string }
+}
+
+Deno.serve(instrument('scan-ad-comments', async (req: Request) => {
+  const pre = handleCors(req)
+  if (pre) return pre
+
   try {
-    // @ts-ignore
-    const supabaseUrl = Deno.env.get("SUPABASE_URL") ?? "";
-    // @ts-ignore
-    const supabaseServiceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
-    // @ts-ignore
-    const encryptionKey = Deno.env.get("FB_TOKEN_ENCRYPTION_KEY") || "default-key-change-me";
-    const supabase = createClient(supabaseUrl, supabaseServiceKey, {
-      db: {
-        schema: 'ads'
-      }
-    });
-    const authHeader = req.headers.get("Authorization");
-    if (!authHeader) throw new Error("Missing Authorization header");
-    const { data: { user }, error: authError } = await supabase.auth.getUser(authHeader.replace("Bearer ", ""));
-    if (authError || !user) throw new Error("Unauthorized");
-    const body = await req.json();
-    const { adAccountId, fbConnectionId, limit = 25 } = body;
-    if (!adAccountId) throw new Error("adAccountId is required");
-    console.log(`💬 [scan-ad-comments] Scanning ADS for UNANSWERED comments: ${adAccountId}`);
-    // Get access token from ad_accounts table (for fetching ads)
-    const { data: adAccount, error: adAccountError } = await supabase.from("ad_accounts").select("access_token, user_id").eq("id", adAccountId).single();
-    if (adAccountError || !adAccount?.access_token) {
-      console.error("❌ [scan-ad-comments] Ad account or token not found:", adAccountError);
-      throw new Error("Ad account not found or access token missing");
-    }
-    const accessToken = adAccount.access_token;
-    console.log(`🔑 [scan-ad-comments] Token retrieved from ad_accounts. Length: ${accessToken?.length || 0}`);
-    // 🔑 Get the FB connection token (has pages_read_engagement permission)
-    // First get the workspace for this user
-    const { data: workspace } = await supabase.from("workspaces").select("id").eq("owner_id", adAccount.user_id).single();
-    let workspaceId = workspace?.id;
-    if (!workspaceId) {
-      const { data: membership } = await supabase.from("team_members").select("workspace_id").eq("user_id", adAccount.user_id).eq("status", "active").single();
-      workspaceId = membership?.workspace_id;
-    }
-    let patriarchToken = accessToken; // Fallback
-    if (workspaceId) {
-      // Use fbConnectionId if provided, otherwise fallback to is_patriarch
-      let fbConnection;
-      if (fbConnectionId) {
-        const { data } = await supabase.from("fb_connections").select("access_token_encrypted").eq("id", fbConnectionId).single();
-        fbConnection = data;
-      } else {
-        const { data } = await supabase.from("fb_connections").select("access_token_encrypted").eq("workspace_id", workspaceId).eq("is_patriarch", true).single();
-        fbConnection = data;
-      }
-      if (fbConnection?.access_token_encrypted) {
-        // @ts-ignore
-        const encryptionKey = Deno.env.get("FB_TOKEN_ENCRYPTION_KEY") || "default-key-change-me";
-        const { data: decryptedToken } = await supabase.rpc("decrypt_fb_token", {
-          encrypted_token: fbConnection.access_token_encrypted,
-          encryption_key: encryptionKey
-        });
-        if (decryptedToken) {
-          patriarchToken = decryptedToken;
-          console.log(`🔐 [scan-ad-comments] FB connection token decrypted. Length: ${patriarchToken.length}`);
-        }
-      }
-    }
-    // Get default page ID from account_settings
-    const { data: accountSettings } = await supabase.from('account_settings').select('default_page_id').eq('ad_account_id', adAccountId).maybeSingle();
-    const defaultPageId = accountSettings?.default_page_id;
-    console.log(`📄 [scan-ad-comments] Default Page ID: ${defaultPageId || 'not set'}`);
-    // Sentiment analysis function
-    const analyzeSentiment = (text)=>{
-      const lowerText = text.toLowerCase();
-      const positiveWords = [
-        'ótimo',
-        'excelente',
-        'maravilhoso',
-        'perfeito',
-        'amei',
-        'adorei',
-        'parabéns',
-        'recomendo',
-        'top',
-        'incrível',
-        'bom',
-        'boa',
-        'legal',
-        'love',
-        'great',
-        'amazing',
-        'awesome',
-        'obrigado',
-        'obrigada',
-        'show',
-        '❤️',
-        '👏',
-        '🔥',
-        '💪',
-        'quero',
-        'como faço',
-        'interessado',
-        'qual o preço',
-        'quanto custa'
-      ];
-      const negativeWords = [
-        'ruim',
-        'péssimo',
-        'horrível',
-        'caro',
-        'decepcionado',
-        'nunca',
-        'golpe',
-        'fraude',
-        'scam',
-        'fake',
-        'não comprem',
-        'não recomendo',
-        'bad',
-        'terrible',
-        'worst',
-        'mentira',
-        'enganação',
-        'demora',
-        'atraso',
-        'não entregou',
-        'não chegou',
-        'roubou',
-        'furada'
-      ];
-      const hasPositive = positiveWords.some((word)=>lowerText.includes(word));
-      const hasNegative = negativeWords.some((word)=>lowerText.includes(word));
-      if (hasNegative) return 'negative';
-      if (hasPositive && !hasNegative) return 'positive';
-      return 'neutral';
-    };
-    // Check if comment is a question/needs reply
-    const needsReply = (text)=>{
-      const lowerText = text.toLowerCase();
-      const questionIndicators = [
-        '?',
-        'como',
-        'quanto',
-        'qual',
-        'onde',
-        'quando',
-        'quero',
-        'gostaria',
-        'preciso',
-        'procuro',
-        'pix',
-        'whatsapp',
-        'telefone',
-        'encomenda',
-        'entrega',
-        'frete',
-        'prazo',
-        'tamanho',
-        'cor',
-        'disponível',
-        'tem'
-      ];
-      return questionIndicators.some((indicator)=>lowerText.includes(indicator));
-    };
-    // Verify defaultPageId is available (needed to check if page already replied)
-    if (!defaultPageId) {
-      console.log(`⚠️ [scan-ad-comments] No default page ID set, will use page ID from ad posts.`);
-    }
-    console.log(`📄 [scan-ad-comments] Using Page ID for replies check: ${defaultPageId || 'will auto-detect from ads'}`);
-    // 🔑 Get ALL Page Access Tokens using /me/accounts (official Meta approach)
-    // Cache all page tokens so we can match dynamically per ad
-    const pageTokenCache = new Map();
-    let diagnosticInfo = {
-      patriarchTokenLength: patriarchToken?.length || 0,
-      defaultPageId: defaultPageId,
+    const admin = createAdminClient()
+    const body = await parseBody(req, bodySchema)
+    const ctx = await requireAgency(req, admin, { workspaceId: body.workspace_id })
+    const adAccountId = body.adAccountId
+    const { token: userToken } = await getAccountToken(admin, ctx.workspaceId, adAccountId)
+
+    // Página padrão da conta (account_settings fica no schema 'ads', fora do escopo).
+    const ads = createClient(Deno.env.get('SUPABASE_URL') ?? '', Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '', {
+      db: { schema: 'ads' },
+      auth: { persistSession: false },
+    })
+    const { data: settings } = await ads.from('account_settings').select('default_page_id').eq('ad_account_id', adAccountId).maybeSingle()
+    const defaultPageId: string | null = settings?.default_page_id ?? null
+
+    // Tokens de página do perfil, por id da página.
+    const pageTokens = new Map<string, string>()
+    const diagnosticInfo = {
+      defaultPageId,
       pagesFound: 0,
-      pageIds: [],
+      pageIds: [] as string[],
       cachedPageTokens: 0,
-      error: null
-    };
+      error: null as string | null,
+    }
     try {
-      console.log(`📄 [scan-ad-comments] Getting ALL Page Access Tokens via /me/accounts...`);
-      console.log(`📄 [scan-ad-comments] Patriarch token length: ${patriarchToken?.length || 0}`);
-      const accountsUrl = `https://graph.facebook.com/${META_API_VERSION}/me/accounts?fields=id,name,access_token&access_token=${patriarchToken}`;
-      const accountsResponse = await fetch(accountsUrl);
-      const accountsData = await accountsResponse.json();
-      if (accountsData.error) {
-        console.log(`⚠️ [scan-ad-comments] Error fetching /me/accounts: ${JSON.stringify(accountsData.error)}`);
-        diagnosticInfo.error = accountsData.error?.message || 'Unknown error';
-      } else if (accountsData.data) {
-        const pages = accountsData.data;
-        diagnosticInfo.pagesFound = pages.length;
-        diagnosticInfo.pageIds = pages.map((p)=>p.id);
-        console.log(`📄 [scan-ad-comments] Found ${pages.length} managed pages: ${pages.map((p)=>`${p.name} (${p.id})`).join(', ')}`);
-        // Cache ALL page tokens
-        for (const page of pages){
-          if (page.id && page.access_token) {
-            pageTokenCache.set(page.id, page.access_token);
-          }
-        }
-        diagnosticInfo.cachedPageTokens = pageTokenCache.size;
-        console.log(`🔑 [scan-ad-comments] Cached ${pageTokenCache.size} Page Access Tokens`);
-      } else {
-        diagnosticInfo.error = 'No data in /me/accounts response';
-      }
+      const { data: pages } = await graphPaged<{ id: string; access_token?: string }>(userToken, 'me/accounts', {
+        fields: 'id,name,access_token',
+        limit: 100,
+      }, { maxPages: 5 })
+      diagnosticInfo.pagesFound = pages.length
+      diagnosticInfo.pageIds = pages.map((p) => p.id)
+      for (const p of pages) if (p.id && p.access_token) pageTokens.set(p.id, p.access_token)
+      diagnosticInfo.cachedPageTokens = pageTokens.size
     } catch (err) {
-      console.log(`⚠️ [scan-ad-comments] Exception getting Page Access Tokens:`, err);
-      diagnosticInfo.error = err?.message || 'Exception';
+      diagnosticInfo.error = err instanceof Error ? err.message : String(err)
     }
-    // Helper function to get the right token for a given post
-    const getTokenForPost = (postId)=>{
-      // Extract Page ID from effective_object_story_id (format: PAGE_ID_POST_ID)
-      const parts = postId.split('_');
-      const pageId = parts.length >= 2 ? parts[0] : null;
-      if (pageId && pageTokenCache.has(pageId)) {
-        return {
-          token: pageTokenCache.get(pageId),
-          pageId
-        };
-      }
-      // Fallback: try defaultPageId if set
-      if (defaultPageId && pageTokenCache.has(defaultPageId)) {
-        return {
-          token: pageTokenCache.get(defaultPageId),
-          pageId: defaultPageId
-        };
-      }
-      // Last resort: use patriarch token (likely to fail with permission error)
-      return {
-        token: patriarchToken,
-        pageId
-      };
-    };
-    console.log(`🔍 [scan-ad-comments] DIAGNOSTIC INFO: ${JSON.stringify(diagnosticInfo)}`);
-    // 2. Fetch ACTIVE ADS directly instead of Page Feed
-    // This is critical: We want comments on ADS, not just organic posts
-    const adsUrl = `https://graph.facebook.com/${META_API_VERSION}/${adAccountId}/ads?` + `fields=id,name,campaign{id,name},creative{id,effective_object_story_id}&` + `effective_status=['ACTIVE']&limit=50&access_token=${accessToken}`;
-    console.log(`📋 [scan-ad-comments] Fetching active ads...`);
-    const adsResponse = await fetch(adsUrl);
-    const adsData = await adsResponse.json();
-    if (adsData.error) {
-      throw new Error(`Error fetching ads: ${adsData.error.message}`);
+
+    // Post no formato PAGEID_POSTID: usa o token da página dona; senão a padrão; senão o do perfil.
+    const tokenForPost = (postId: string) => {
+      const pageId = postId.includes('_') ? postId.split('_')[0] : null
+      if (pageId && pageTokens.has(pageId)) return pageTokens.get(pageId)!
+      if (defaultPageId && pageTokens.has(defaultPageId)) return pageTokens.get(defaultPageId)!
+      return userToken
     }
-    const activeAds = adsData.data || [];
-    console.log(`📋 [scan-ad-comments] Found ${activeAds.length} active ads.`);
-    // 3. Scan comments on each ad's underlying post (effective_object_story_id)
-    const allUnansweredComments = [];
-    let totalCommentsScanned = 0;
-    let permissionErrorCount = 0;
-    let permissionErrorMessage = '';
-    // Dedup posts (multiple ads might use same post)
-    const processedPostIds = new Set();
-    for (const ad of activeAds){
-      const postId = ad.creative?.effective_object_story_id;
-      if (!postId || processedPostIds.has(postId)) continue;
-      processedPostIds.add(postId);
+
+    const adsRes = await graph<{ data?: MetaAd[] }>(userToken, `${adAccountId}/ads`, {
+      fields: 'id,name,campaign{id,name},creative{id,effective_object_story_id}',
+      effective_status: "['ACTIVE']",
+      limit: 50,
+    })
+    const activeAds = adsRes.data ?? []
+
+    const rows: UnansweredRow[] = []
+    let totalCommentsScanned = 0
+    let permissionErrorCount = 0
+    let permissionErrorMessage = ''
+    const processed = new Set<string>()
+
+    for (const ad of activeAds) {
+      const postId = ad.creative?.effective_object_story_id
+      if (!postId || processed.has(postId) || !/^\d{1,32}(?:_\d{1,32})?$/.test(postId)) continue
+      processed.add(postId)
       try {
-        // Get the correct Page Access Token for this specific post
-        const { token: postToken, pageId: postPageId } = getTokenForPost(postId);
-        if (postToken === patriarchToken) {
-          console.log(`⚠️ [scan-ad-comments] No Page Token found for post ${postId} (Page: ${postPageId}), using fallback patriarch token`);
-        } else {
-          console.log(`🔑 [scan-ad-comments] Using Page Token for post ${postId} (Page: ${postPageId})`);
-        }
-        // Fetch comments WITH replies count
-        const commentsUrl = `https://graph.facebook.com/${META_API_VERSION}/${postId}/comments?` + `fields=id,message,from,created_time,like_count,comment_count,is_hidden,` + `comments{id,from,message}` + // Get replies to check if answered
-        `&limit=50&order=reverse_chronological&filter=stream&access_token=${postToken}`;
-        const commentsResponse = await fetch(commentsUrl);
-        const commentsData = await commentsResponse.json();
-        if (commentsData.error) {
-          const errorMsg = commentsData.error.message || 'Unknown error';
-          const errorCode = commentsData.error.code || 0;
-          console.log(`⚠️ [scan-ad-comments] Error getting comments for post ${postId} (Ad: ${ad.name}): [Code: ${errorCode}] ${errorMsg}`);
-          // Track permission errors specifically
-          if (errorCode === 10 || errorMsg.includes('pages_read_engagement') || errorMsg.includes('permission')) {
-            permissionErrorCount++;
-            permissionErrorMessage = errorMsg;
-            console.log(`🔐 [scan-ad-comments] PERMISSION ERROR detected for Page ${postPageId}.`);
-            console.log(`🔐 [scan-ad-comments] This usually means the user is not an admin of this page, or the page is not in their managed pages list.`);
-            console.log(`🔐 [scan-ad-comments] Available pages: ${diagnosticInfo.pageIds.join(', ')}`);
-          }
-          continue;
-        }
-        const comments = commentsData.data || [];
-        totalCommentsScanned += comments.length;
-        // Filter for UNANSWERED comments only
-        for (const comment of comments){
-          // Skip hidden comments
-          if (comment.is_hidden) continue;
-          // Skip comments from the Page itself (if any slipped through)
-          if (comment.from?.id === defaultPageId) continue;
-          // Check if the page already replied
-          const replies = comment.comments?.data || [];
-          const pageReplied = replies.some((reply)=>reply.from?.id === defaultPageId);
-          // If not replied by page
-          if (!pageReplied) {
-            allUnansweredComments.push({
-              id: comment.id,
-              message: comment.message,
-              from: comment.from,
-              created_time: comment.created_time,
-              like_count: comment.like_count,
-              comment_count: comment.comment_count,
-              is_hidden: comment.is_hidden,
-              sentiment: analyzeSentiment(comment.message || ''),
-              has_reply: false,
-              ad_id: ad.id,
-              ad_name: ad.name,
-              campaign_id: ad.campaign?.id,
-              campaign_name: ad.campaign?.name,
-              post_id: postId
-            });
-          }
+        const res = await graph<{ data?: MetaComment[] }>(tokenForPost(postId), `${postId}/comments`, {
+          fields: 'id,message,from,created_time,like_count,comment_count,is_hidden,comments{id,from,message}',
+          limit: 50,
+          order: 'reverse_chronological',
+          filter: 'stream',
+        })
+        const comments = res.data ?? []
+        totalCommentsScanned += comments.length
+        for (const c of comments) {
+          if (c.is_hidden) continue
+          if (c.from?.id === defaultPageId) continue
+          const pageReplied = (c.comments?.data ?? []).some((r) => r.from?.id === defaultPageId)
+          if (pageReplied) continue
+          rows.push({
+            id: c.id,
+            message: c.message,
+            from: c.from,
+            created_time: c.created_time,
+            like_count: c.like_count,
+            comment_count: c.comment_count,
+            is_hidden: c.is_hidden,
+            sentiment: analyzeSentiment(c.message || ''),
+            has_reply: false,
+            ad_id: ad.id,
+            ad_name: ad.name,
+            campaign_id: ad.campaign?.id,
+            campaign_name: ad.campaign?.name,
+            post_id: postId,
+          })
         }
       } catch (err) {
-        console.log(`⚠️ [scan-ad-comments] Error processing ad post ${postId}:`, err);
+        const m = err instanceof Error ? err.message : String(err)
+        if ((err instanceof MetaGraphError && err.status === 403) || m.includes('pages_read_engagement') || m.includes('permission')) {
+          permissionErrorCount++
+          permissionErrorMessage = m
+        }
+        console.warn(`[scan-ad-comments] comentários do post falharam: ${m}`)
       }
     }
-    // Sort unanswered comments: questions first, then negative, then by date
-    allUnansweredComments.sort((a, b)=>{
-      const aIsQuestion = needsReply(a.message || '');
-      const bIsQuestion = needsReply(b.message || '');
-      const aIsNegative = a.sentiment === 'negative';
-      const bIsNegative = b.sentiment === 'negative';
-      // Questions first
-      if (aIsQuestion && !bIsQuestion) return -1;
-      if (!aIsQuestion && bIsQuestion) return 1;
-      // Then negatives
-      if (aIsNegative && !bIsNegative) return -1;
-      if (!aIsNegative && bIsNegative) return 1;
-      // Then by date (newest first)
-      return new Date(b.created_time).getTime() - new Date(a.created_time).getTime();
-    });
-    console.log(`📊 [scan-ad-comments] Found ${allUnansweredComments.length} unanswered comments out of ${totalCommentsScanned} total.`);
-    // 3. Generate insights based on unanswered comments
-    const insights = [];
-    const negativeUnanswered = allUnansweredComments.filter((c)=>c.sentiment === 'negative');
-    const questionUnanswered = allUnansweredComments.filter((c)=>needsReply(c.message || ''));
-    // Insight for negative unanswered comments (HIGH PRIORITY)
-    if (negativeUnanswered.length > 0) {
+
+    // Perguntas primeiro, depois negativos, depois mais recentes.
+    rows.sort((a, b) => {
+      const qa = needsReply(a.message || ''), qb = needsReply(b.message || '')
+      if (qa !== qb) return qa ? -1 : 1
+      const na = a.sentiment === 'negative', nb = b.sentiment === 'negative'
+      if (na !== nb) return na ? -1 : 1
+      return new Date(b.created_time).getTime() - new Date(a.created_time).getTime()
+    })
+
+    const sample = (list: UnansweredRow[]) => list.slice(0, 5).map((c) => ({
+      id: c.id,
+      author: c.from?.name || 'Usuário',
+      text: c.message,
+      timestamp: c.created_time,
+      sentiment: c.sentiment,
+      ad_name: c.ad_name,
+      ad_id: c.ad_id,
+      post_id: c.post_id,
+    }))
+
+    const negatives = rows.filter((c) => c.sentiment === 'negative')
+    const questions = rows.filter((c) => needsReply(c.message || ''))
+    const insights: Record<string, unknown>[] = []
+    if (negatives.length > 0) {
       insights.push({
         type: 'COMMENT',
         severity: 'HIGH',
-        title: `🚨 ${negativeUnanswered.length} comentário(s) negativo(s) sem resposta`,
+        title: `🚨 ${negatives.length} comentário(s) negativo(s) sem resposta`,
         subtitle: 'Requer atenção imediata',
-        unanswered_count: negativeUnanswered.length,
-        sample_comments: negativeUnanswered.slice(0, 5).map((c)=>({
-            id: c.id,
-            author: c.from?.name || 'Usuário',
-            text: c.message,
-            timestamp: c.created_time,
-            sentiment: c.sentiment,
-            ad_name: c.ad_name,
-            ad_id: c.ad_id,
-            post_id: c.post_id
-          })),
-        automation_action: 'Responder Urgente'
-      });
+        unanswered_count: negatives.length,
+        sample_comments: sample(negatives),
+        automation_action: 'Responder Urgente',
+      })
     }
-    // Insight for question comments (potential leads)
-    if (questionUnanswered.length > 0) {
+    if (questions.length > 0) {
       insights.push({
         type: 'OPPORTUNITY',
         severity: 'MEDIUM',
-        title: `💬 ${questionUnanswered.length} pergunta(s) de potenciais clientes sem resposta`,
+        title: `💬 ${questions.length} pergunta(s) de potenciais clientes sem resposta`,
         subtitle: 'Possíveis leads aguardando',
-        unanswered_count: questionUnanswered.length,
-        sample_comments: questionUnanswered.slice(0, 5).map((c)=>({
-            id: c.id,
-            author: c.from?.name || 'Usuário',
-            text: c.message,
-            timestamp: c.created_time,
-            sentiment: c.sentiment,
-            ad_name: c.ad_name,
-            ad_id: c.ad_id,
-            post_id: c.post_id
-          })),
-        automation_action: 'Responder para Converter'
-      });
+        unanswered_count: questions.length,
+        sample_comments: sample(questions),
+        automation_action: 'Responder para Converter',
+      })
     }
-    // Summary insight if there are any unanswered
-    if (allUnansweredComments.length > 0) {
+    if (rows.length > 0) {
       insights.unshift({
         type: 'COMMENT',
-        severity: allUnansweredComments.length >= 10 ? 'HIGH' : 'MEDIUM',
-        title: `📬 ${allUnansweredComments.length} comentário(s) aguardando resposta`,
-        subtitle: `${negativeUnanswered.length} negativos, ${questionUnanswered.length} perguntas`,
-        total_unanswered: allUnansweredComments.length,
-        negative_count: negativeUnanswered.length,
-        question_count: questionUnanswered.length,
-        automation_action: 'Gerenciar Comentários'
-      });
+        severity: rows.length >= 10 ? 'HIGH' : 'MEDIUM',
+        title: `📬 ${rows.length} comentário(s) aguardando resposta`,
+        subtitle: `${negatives.length} negativos, ${questions.length} perguntas`,
+        total_unanswered: rows.length,
+        negative_count: negatives.length,
+        question_count: questions.length,
+        automation_action: 'Gerenciar Comentários',
+      })
     }
-    // Add warning insight if there were permission errors
     if (permissionErrorCount > 0) {
       insights.unshift({
         type: 'WARNING',
         severity: 'HIGH',
-        title: `🔐 Erro de acesso aos comentários`,
+        title: '🔐 Erro de acesso aos comentários',
         subtitle: `${permissionErrorCount} anúncio(s) não puderam ser escaneados`,
-        description: "Não conseguimos obter o Token de Acesso da Página para ler os comentários. Verifique se você é Administrador da página que publica os anúncios.",
-        solution: 'Reconecte seu perfil do Facebook em Configurações > Conexões e garanta que todas as permissões de Página foram aceitas.',
-        automation_action: 'Reconectar Perfil'
-      });
+        description: 'Não conseguimos o token da página para ler os comentários. Verifique se o perfil é administrador da página que publica os anúncios.',
+        solution: 'Reconecte o perfil do Facebook em Conexões e aceite todas as permissões de página.',
+        automation_action: 'Reconectar Perfil',
+      })
     }
-    return new Response(JSON.stringify({
+
+    return jsonResponse({
       success: true,
       scanned_ads: activeAds.length,
       total_comments_scanned: totalCommentsScanned,
-      unanswered_count: allUnansweredComments.length,
-      negative_unanswered: negativeUnanswered.length,
-      question_unanswered: questionUnanswered.length,
+      unanswered_count: rows.length,
+      negative_unanswered: negatives.length,
+      question_unanswered: questions.length,
       insights,
-      unanswered_comments: allUnansweredComments,
-      // Permission error details for debugging
-      permission_error: permissionErrorCount > 0 ? {
-        count: permissionErrorCount,
-        message: permissionErrorMessage,
-        solution: 'Reconnect your Facebook profile. Ensure you grant "pages_read_engagement" and that you are an Admin of the page linked to the ads.'
-      } : null,
-      diagnostic: diagnosticInfo
-    }), {
-      headers: {
-        ...corsHeaders,
-        "Content-Type": "application/json"
-      }
-    });
-  } catch (error) {
-    console.error("❌ [scan-ad-comments] Error:", error);
-    return new Response(JSON.stringify({
-      error: error.message
-    }), {
-      status: 400,
-      headers: {
-        ...corsHeaders,
-        "Content-Type": "application/json"
-      }
-    });
+      unanswered_comments: rows,
+      permission_error: permissionErrorCount > 0
+        ? {
+          count: permissionErrorCount,
+          message: permissionErrorMessage,
+          solution: 'Reconecte o perfil do Facebook, aceite "pages_read_engagement" e confira se ele é admin da página dos anúncios.',
+        }
+        : null,
+      diagnostic: diagnosticInfo,
+    })
+  } catch (err) {
+    return errorResponse(err, 'scan-ad-comments')
   }
-}));
+}))

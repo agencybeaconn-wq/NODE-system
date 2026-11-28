@@ -115,7 +115,8 @@ export default function ClientDetails() {
 
     // Página ÚNICA (2026-08): as abas Onboarding/Briefing/Documentos/Preços/
     // Conexões sairam — briefing e preços vivem no Briefing geral; a conexão
-    // Shopify mora dentro do ClientSettingsView (ConnectionsHub onlyShopify).
+    // Shopify (ConnectionsHub onlyShopify) e as contas Meta da loja
+    // (ClientMetaAccounts) moram dentro do ClientSettingsView.
     return (
         <div key={id} className="w-full">
             <div className="w-full px-10 py-6">

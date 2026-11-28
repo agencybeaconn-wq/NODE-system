@@ -1,171 +1,232 @@
 // Edge function: client-upload
-// Endpoint publico (sem JWT) usado pela pagina /upload/<token>.
+// Endpoint público (sem JWT) usado pela página /upload/<token>. Quem autoriza
+// é o token do link criado pela agência, não o usuário.
 // Actions:
 //   - INFO: retorna metadados do link
-//   - UPLOAD: recebe arquivo -> Storage (backup) -> Meta Ads (asset library) -> client_uploads + asset_folder_items
+//   - UPLOAD: recebe arquivo -> Storage (backup) -> Meta Ads (biblioteca) -> client_uploads + asset_folder_items
+// Token da Meta: o do perfil dono da conta do link, no workspace da loja do
+// link (_shared/meta.ts). A conta precisa estar entre as contas da loja.
 // Adoptado do Leverads.AI 2026-05-19.
-// @ts-nocheck
-import { instrument } from "../_shared/logger.ts";
-import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+import { instrument } from '../_shared/logger.ts'
+import { createClient, type SupabaseClient } from 'https://esm.sh/@supabase/supabase-js@2'
+import {
+  createAdminClient,
+  errorResponse,
+  getAccountToken,
+  getStoreAccounts,
+  graph,
+  graphFetch,
+  handleCors,
+  HttpError,
+  jsonResponse,
+  META_API_VERSION,
+  normalizeActId,
+} from '../_shared/meta.ts'
 
-const corsHeaders = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
-  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS'
-};
+const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/gif'])
+const ALLOWED_VIDEO_MIMES = new Set(['video/mp4', 'video/quicktime', 'video/webm', 'video/x-msvideo'])
+const ALLOWED_MIMES = new Set([...ALLOWED_IMAGE_MIMES, ...ALLOWED_VIDEO_MIMES])
 
-const ALLOWED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/gif']);
-const ALLOWED_VIDEO_MIMES = new Set(['video/mp4', 'video/quicktime', 'video/webm', 'video/x-msvideo']);
-const ALLOWED_MIMES = new Set([...ALLOWED_IMAGE_MIMES, ...ALLOWED_VIDEO_MIMES]);
-
-function isVideo(mime) { return ALLOWED_VIDEO_MIMES.has(mime); }
-
-const META_API_VERSION = 'v24.0';
-const SUPABASE_URL = Deno.env.get('SUPABASE_URL');
-const SERVICE_ROLE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY');
-
-function jsonResponse(payload, status = 200) {
-  return new Response(JSON.stringify(payload), {
-    status, headers: { ...corsHeaders, 'Content-Type': 'application/json' }
-  });
+interface UploadLink {
+  id: string
+  user_id: string | null
+  account_id: string | null
+  target_folder_id: string | null
+  name: string | null
+  is_active: boolean
+  expires_at: string | null
+  max_file_size_mb: number
+  agency_client_id: string | null
 }
 
-async function getLink(supabase, token) {
+interface MetaAsset {
+  metaAssetId: string
+  metaAssetUrl: string | null
+}
+
+// deno-lint-ignore no-explicit-any
+async function getLink(supabase: SupabaseClient<any, any, any>, token: string): Promise<UploadLink | null> {
   const { data, error } = await supabase
     .from('client_upload_links')
     .select('id, user_id, account_id, target_folder_id, name, is_active, expires_at, max_file_size_mb, agency_client_id')
-    .eq('token', token).maybeSingle();
-  if (error) throw new Error(error.message);
-  if (!data) return null;
-  if (!data.is_active) return null;
-  if (data.expires_at && new Date(data.expires_at) <= new Date()) return null;
-  return data;
+    .eq('token', token)
+    .maybeSingle<UploadLink>()
+  if (error) {
+    console.error('[client-upload] falha ao ler o link:', error.message)
+    throw new HttpError(500, 'Não foi possível validar o link.')
+  }
+  if (!data || !data.is_active) return null
+  if (data.expires_at && new Date(data.expires_at) <= new Date()) return null
+  return data
 }
 
-async function uploadImageToMeta(accountId, accessToken, base64, fileName) {
-  const actId = accountId.startsWith('act_') ? accountId : `act_${accountId}`;
-  const params = new URLSearchParams();
-  params.append('access_token', accessToken);
-  params.append('bytes', base64);
-  params.append('name', fileName);
-  const res = await fetch(`https://graph.facebook.com/${META_API_VERSION}/${actId}/adimages`, { method: 'POST', body: params });
-  const json = await res.json();
-  if (json.error) throw new Error(`Meta: ${json.error.message}`);
-  const key = Object.keys(json.images || {})[0];
-  const data = json.images?.[key];
-  if (!data) throw new Error('Meta: upload sem retorno');
-  return { metaAssetId: data.hash, metaAssetUrl: data.url };
+/** Token da conta do link, no workspace da loja do link. Sem loja ou conta fora da loja: 409. */
+async function resolveLinkToken(admin: SupabaseClient, link: UploadLink): Promise<{ token: string; actId: string }> {
+  if (!link.agency_client_id || !link.account_id) {
+    throw new HttpError(409, 'Link sem loja ou conta de anúncio. Avise sua agência.')
+  }
+  const actId = normalizeActId(link.account_id)
+  const store = await getStoreAccounts(admin, link.agency_client_id)
+  if (!store.accounts.includes(actId)) {
+    throw new HttpError(409, 'A conta de anúncio deste link não está vinculada à loja. Avise sua agência.')
+  }
+  const { token } = await getAccountToken(admin, store.workspaceId, actId)
+  return { token, actId }
 }
 
-async function uploadVideoToMeta(accountId, accessToken, file) {
-  const actId = accountId.startsWith('act_') ? accountId : `act_${accountId}`;
-  const fd = new FormData();
-  fd.append('access_token', accessToken);
-  fd.append('source', file, file.name);
-  if (file.name) fd.append('name', file.name);
-  const res = await fetch(`https://graph.facebook.com/${META_API_VERSION}/${actId}/advideos`, { method: 'POST', body: fd });
-  const json = await res.json();
-  if (json.error) throw new Error(`Meta video: ${json.error.message}`);
-  if (!json.id) throw new Error('Meta video: upload sem retorno');
-  return { metaAssetId: json.id, metaAssetUrl: null };
+async function uploadImageToMeta(token: string, actId: string, base64: string, fileName: string): Promise<MetaAsset> {
+  const json = await graph<{ images?: Record<string, { hash: string; url: string }> }>(
+    token,
+    `${actId}/adimages`,
+    undefined,
+    { method: 'POST', body: { bytes: base64, name: fileName }, timeoutMs: 120_000 },
+  )
+  const first = Object.values(json.images ?? {})[0]
+  if (!first) throw new HttpError(502, 'A Meta não devolveu a imagem enviada.')
+  return { metaAssetId: first.hash, metaAssetUrl: first.url }
 }
 
-Deno.serve(instrument("client-upload", async (req) => {
-  if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders });
+// Vídeo precisa de multipart, que o graph() (JSON) não cobre. graphFetch põe o
+// token só no header Authorization, nunca na URL nem no corpo.
+async function uploadVideoToMeta(token: string, actId: string, file: File): Promise<MetaAsset> {
+  const fd = new FormData()
+  fd.append('source', file, file.name)
+  if (file.name) fd.append('name', file.name)
+  let res: Response
+  try {
+    res = await graphFetch(token, `https://graph.facebook.com/${META_API_VERSION}/${actId}/advideos`, {
+      method: 'POST',
+      body: fd,
+      signal: AbortSignal.timeout(300_000),
+    })
+  } catch {
+    throw new HttpError(504, 'A Meta demorou demais para receber o vídeo.')
+  }
+  const json = await res.json().catch(() => ({})) as { id?: string; error?: { message?: string; code?: number } }
+  if (!res.ok || json.error) {
+    if (json.error?.code === 190 || json.error?.code === 102) {
+      throw new HttpError(409, 'O acesso do perfil do Facebook da agência expirou. Avise sua agência.')
+    }
+    throw new HttpError(502, `Erro da Meta ao enviar o vídeo: ${json.error?.message ?? `HTTP ${res.status}`}`)
+  }
+  if (!json.id) throw new HttpError(502, 'A Meta não devolveu o vídeo enviado.')
+  return { metaAssetId: json.id, metaAssetUrl: null }
+}
 
-  const supabase = createClient(SUPABASE_URL, SERVICE_ROLE_KEY, {
-    db: { schema: 'ads' }, auth: { persistSession: false }
-  });
+function toBase64(bytes: Uint8Array): string {
+  let binary = ''
+  for (let i = 0; i < bytes.byteLength; i++) binary += String.fromCharCode(bytes[i])
+  return btoa(binary)
+}
+
+Deno.serve(instrument('client-upload', async (req: Request) => {
+  const pre = handleCors(req)
+  if (pre) return pre
+
+  const admin = createAdminClient()
+  // As tabelas do link de upload continuam no schema 'ads' (fora do escopo desta mudança).
+  const supabase = createClient(Deno.env.get('SUPABASE_URL') ?? '', Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '', {
+    db: { schema: 'ads' },
+    auth: { persistSession: false },
+  })
 
   try {
-    const url = new URL(req.url);
-    const action = (url.searchParams.get('action') || '').toUpperCase();
-    const token = url.searchParams.get('token') || '';
-    if (!token) return jsonResponse({ error: 'token required' }, 400);
+    const url = new URL(req.url)
+    const action = (url.searchParams.get('action') || '').toUpperCase()
+    const token = url.searchParams.get('token') || ''
+    if (!token) return jsonResponse({ error: 'token obrigatório.' }, 400)
 
-    const link = await getLink(supabase, token);
-    if (!link) return jsonResponse({ error: 'Link invalido, inativo ou expirado.' }, 404);
+    const link = await getLink(supabase, token)
+    if (!link) return jsonResponse({ error: 'Link inválido, inativo ou expirado.' }, 404)
 
     if (req.method === 'GET' && action === 'INFO') {
-      let clientName = null;
+      let clientName: string | null = null
       if (link.agency_client_id) {
-        const { data: client } = await supabase.from('agency_clients').select('name').eq('id', link.agency_client_id).maybeSingle();
-        clientName = client?.name ?? null;
+        const { data: client } = await admin.from('agency_clients').select('name').eq('id', link.agency_client_id).maybeSingle()
+        clientName = client?.name ?? null
       }
       return jsonResponse({
-        name: link.name, clientName,
+        name: link.name,
+        clientName,
         maxFileSizeMb: link.max_file_size_mb,
-        allowedMimes: Array.from(ALLOWED_MIMES)
-      });
+        allowedMimes: Array.from(ALLOWED_MIMES),
+      })
     }
 
     if (req.method === 'POST' && action === 'UPLOAD') {
-      const contentType = req.headers.get('content-type') || '';
-      if (!contentType.includes('multipart/form-data')) {
-        return jsonResponse({ error: 'Use multipart/form-data' }, 400);
+      const contentType = req.headers.get('content-type') || ''
+      if (!contentType.includes('multipart/form-data')) return jsonResponse({ error: 'Use multipart/form-data.' }, 400)
+
+      const formData = await req.formData()
+      const file = formData.get('file')
+      const message = formData.get('message')
+      const clientMessage = typeof message === 'string' ? message : null
+      if (!(file instanceof File)) return jsonResponse({ error: 'Arquivo ausente.' }, 400)
+      if (!ALLOWED_MIMES.has(file.type)) return jsonResponse({ error: `Formato não suportado: ${file.type}.` }, 400)
+      if (file.size > link.max_file_size_mb * 1024 * 1024) {
+        return jsonResponse({ error: `Arquivo maior que ${link.max_file_size_mb}MB.` }, 400)
       }
-      const formData = await req.formData();
-      const file = formData.get('file');
-      const clientMessage = formData.get('message') || null;
-      if (!(file instanceof File)) return jsonResponse({ error: 'file ausente' }, 400);
-      if (!ALLOWED_MIMES.has(file.type)) return jsonResponse({ error: `Formato nao suportado: ${file.type}.` }, 400);
 
-      const maxBytes = link.max_file_size_mb * 1024 * 1024;
-      if (file.size > maxBytes) return jsonResponse({ error: `Arquivo maior que ${link.max_file_size_mb}MB.` }, 400);
+      // Resolve o token antes de gravar qualquer coisa no Storage.
+      const { token: metaToken, actId } = await resolveLinkToken(admin, link)
 
-      const { data: account } = await supabase.from('ad_accounts').select('access_token').eq('id', link.account_id).maybeSingle();
-      if (!account?.access_token) return jsonResponse({ error: 'Conta Meta sem token valido. Avise sua agencia.' }, 400);
+      const bytes = new Uint8Array(await file.arrayBuffer())
+      const safeName = file.name.replace(/[^\w.\-]/g, '_').slice(0, 80)
+      const storagePath = `${token}/${crypto.randomUUID()}-${safeName}`
+      const { error: storageErr } = await supabase.storage
+        .from('client-uploads')
+        .upload(storagePath, bytes, { contentType: file.type, upsert: false })
+      if (storageErr) console.warn('[client-upload] Storage falhou (seguindo mesmo assim):', storageErr.message)
 
-      const buffer = await file.arrayBuffer();
-      const bytes = new Uint8Array(buffer);
-
-      const safeName = file.name.replace(/[^\w.\-]/g, '_').slice(0, 80);
-      const storagePath = `${token}/${crypto.randomUUID()}-${safeName}`;
-      const { error: storageErr } = await supabase.storage.from('client-uploads').upload(storagePath, bytes, { contentType: file.type, upsert: false });
-      if (storageErr) console.warn('Storage upload falhou (seguindo mesmo assim):', storageErr.message);
-
-      const fileIsVideo = isVideo(file.type);
-      const assetType = fileIsVideo ? 'VIDEO' : 'IMAGE';
-      let metaAsset;
+      const fileIsVideo = ALLOWED_VIDEO_MIMES.has(file.type)
+      const assetType = fileIsVideo ? 'VIDEO' : 'IMAGE'
+      let metaAsset: MetaAsset
       try {
-        if (fileIsVideo) {
-          metaAsset = await uploadVideoToMeta(link.account_id, account.access_token, file);
-        } else {
-          let binary = '';
-          for (let i = 0; i < bytes.byteLength; i++) binary += String.fromCharCode(bytes[i]);
-          const base64 = btoa(binary);
-          metaAsset = await uploadImageToMeta(link.account_id, account.access_token, base64, file.name);
-        }
+        metaAsset = fileIsVideo
+          ? await uploadVideoToMeta(metaToken, actId, file)
+          : await uploadImageToMeta(metaToken, actId, toBase64(bytes), file.name)
       } catch (e) {
-        if (!storageErr) await supabase.storage.from('client-uploads').remove([storagePath]).catch(() => null);
-        return jsonResponse({ error: e?.message || 'Falha ao enviar pra Meta' }, 502);
+        if (!storageErr) await supabase.storage.from('client-uploads').remove([storagePath]).catch(() => null)
+        throw e
       }
 
-      const { data: inserted, error: insertError } = await supabase.from('client_uploads').insert({
-        link_id: link.id, user_id: link.user_id, account_id: link.account_id,
-        file_name: file.name, file_size: file.size, mime_type: file.type, asset_type: assetType,
-        storage_path: storageErr ? 'direct' : storagePath, client_message: clientMessage,
-        folder_id: link.target_folder_id, status: 'accepted',
-        meta_asset_id: metaAsset.metaAssetId, meta_asset_url: metaAsset.metaAssetUrl,
-        reviewed_at: new Date().toISOString()
-      }).select('id, file_name, status, uploaded_at').single();
-
-      if (insertError) return jsonResponse({ error: 'Falha ao registrar upload (Meta upload OK).' }, 500);
+      const { data: inserted, error: insertError } = await supabase
+        .from('client_uploads')
+        .insert({
+          link_id: link.id,
+          user_id: link.user_id,
+          account_id: link.account_id,
+          file_name: file.name,
+          file_size: file.size,
+          mime_type: file.type,
+          asset_type: assetType,
+          storage_path: storageErr ? 'direct' : storagePath,
+          client_message: clientMessage,
+          folder_id: link.target_folder_id,
+          status: 'accepted',
+          meta_asset_id: metaAsset.metaAssetId,
+          meta_asset_url: metaAsset.metaAssetUrl,
+          reviewed_at: new Date().toISOString(),
+        })
+        .select('id, file_name, status, uploaded_at')
+        .single()
+      if (insertError) return jsonResponse({ error: 'Falha ao registrar o upload (o envio à Meta deu certo).' }, 500)
 
       if (link.target_folder_id) {
         const { error: linkErr } = await supabase.from('asset_folder_items').insert({
-          folder_id: link.target_folder_id, asset_id: metaAsset.metaAssetId,
-          asset_type: assetType, user_id: link.user_id
-        });
-        if (linkErr) console.warn('Falha ao linkar asset a pasta:', linkErr.message);
+          folder_id: link.target_folder_id,
+          asset_id: metaAsset.metaAssetId,
+          asset_type: assetType,
+          user_id: link.user_id,
+        })
+        if (linkErr) console.warn('[client-upload] falha ao ligar o arquivo à pasta:', linkErr.message)
       }
 
-      return jsonResponse({ success: true, upload: inserted });
+      return jsonResponse({ success: true, upload: inserted })
     }
 
-    return jsonResponse({ error: 'Action invalida. Use INFO ou UPLOAD.' }, 400);
+    return jsonResponse({ error: 'Action inválida. Use INFO ou UPLOAD.' }, 400)
   } catch (err) {
-    console.error('client-upload error:', err);
-    return jsonResponse({ error: err?.message || 'Erro interno' }, 500);
+    return errorResponse(err, 'client-upload')
   }
-}));
+}))

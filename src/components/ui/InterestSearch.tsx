@@ -60,11 +60,9 @@ export function InterestSearch({
         setError(null);
 
         try {
-            const { data: { session } } = await supabase.auth.getSession();
-
+            // O invoke já envia o JWT da sessão; o token Meta é resolvido no servidor.
             const { data, error: fnError } = await supabase.functions.invoke('search-meta-interests', {
-                body: { query: searchQuery, accountId: selectedAccountId },
-                headers: session?.access_token ? { Authorization: `Bearer ${session.access_token}` } : {}
+                body: { query: searchQuery, accountId: selectedAccountId }
             });
 
             if (fnError) {

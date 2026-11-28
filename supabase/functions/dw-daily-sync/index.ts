@@ -4,68 +4,120 @@
 //   • Shopify orders (updated_at_min) → dw_orders + dw_order_items + dw_customers
 //   • Meta insights (last N days) → dw_meta_insights_daily (campaigns/ads também)
 //
+// Quem chama: chamada interna (service role no Authorization ou o segredo
+// interno no header X-Internal-Auth: cron via pg_net, client-onboarder) ou
+// agência logada (só lojas do próprio workspace).
+// Meta: cada conta usa o token do perfil dono dela no workspace da loja
+// (dw_meta_accounts.client_id → agency_clients.workspace_id → getAccountToken).
+// Nunca usa "o token mais novo de qualquer workspace".
+//
 // Body opcional:
-//   { days?: 3, only?: "meta" | "shopify", client_id?: uuid }
+//   { days?: 3, only?: "meta" | "shopify" | "both", client_id?: uuid }
 //
 // Idempotente (UPSERT por (client_id, shopify_order_id) e por (entity_id, entity_type, date)).
 
-// @ts-ignore
-import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
 import { instrument } from "../_shared/logger.ts";
+import { z } from 'https://esm.sh/zod@3.25.76'
+import type { SupabaseClient } from 'https://esm.sh/@supabase/supabase-js@2'
+import {
+  HttpError,
+  createAdminClient,
+  errorResponse,
+  getAccountToken,
+  getStoreAccounts,
+  graphPaged,
+  handleCors,
+  isInternalRequest,
+  jsonResponse,
+  metaZ,
+  normalizeActId,
+  requireAgency,
+} from '../_shared/meta.ts'
+import { addDays, todayInBrazil } from '../_shared/meta-metrics.ts'
 
-const META_API = 'https://graph.facebook.com/v21.0'
 const SHOPIFY_API_VERSION = '2025-01'
 
-const corsHeaders = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
+const bodySchema = z.object({
+  days: z.number().int().min(1, 'days mínimo 1.').max(90, 'days máximo 90.').optional().default(3),
+  only: z.enum(['meta', 'shopify', 'both']).optional().default('both'),
+  client_id: metaZ.uuid.optional(),
+})
+
+type SyncBody = z.output<typeof bodySchema>
+
+/** Escopo do sync. workspaceId null = todos os workspaces (só chamada interna). */
+interface Scope {
+  workspaceId: string | null
+  clientId: string | null
 }
 
-// @ts-ignore
+// O cron pode mandar corpo vazio: vale como {}.
+async function readBody(req: Request): Promise<SyncBody> {
+  const text = await req.text()
+  let raw: unknown = {}
+  if (text.trim()) {
+    try {
+      raw = JSON.parse(text)
+    } catch {
+      throw new HttpError(400, 'Corpo da requisição precisa ser JSON válido.')
+    }
+  }
+  const parsed = bodySchema.safeParse(raw)
+  if (!parsed.success) throw new HttpError(400, 'Dados inválidos na requisição.', parsed.error.flatten())
+  return parsed.data
+}
+
+async function resolveScope(req: Request, supabase: SupabaseClient, body: SyncBody): Promise<Scope> {
+  if (isInternalRequest(req)) return { workspaceId: null, clientId: body.client_id ?? null }
+  const ctx = await requireAgency(req, supabase)
+  // Loja de outro workspace vira 404.
+  if (body.client_id) await getStoreAccounts(supabase, body.client_id, ctx.workspaceId)
+  return { workspaceId: ctx.workspaceId, clientId: body.client_id ?? null }
+}
+
 Deno.serve(instrument("dw-daily-sync", async (req: Request) => {
-  if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders })
+  const pre = handleCors(req)
+  if (pre) return pre
 
   const t0 = Date.now()
-  const body = await req.json().catch(() => ({}))
-  const DAYS = body.days ?? 3
-  const ONLY = body.only ?? 'both' // 'shopify' | 'meta' | 'both'
-  const CLIENT_FILTER = body.client_id ?? null
+  let supabase: SupabaseClient
+  let body: SyncBody
+  let scope: Scope
+  try {
+    supabase = createAdminClient()
+    body = await readBody(req)
+    scope = await resolveScope(req, supabase, body)
+  } catch (err) {
+    return errorResponse(err, 'dw-daily-sync')
+  }
 
-  const supabase = createClient(
-    // @ts-ignore
-    Deno.env.get('SUPABASE_URL') ?? '',
-    // @ts-ignore
-    Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? ''
-  )
-
-  const result: any = { ok: true, days: DAYS, shopify: null, meta: null, errors: [] }
+  const result: any = { ok: true, days: body.days, shopify: null, meta: null, errors: [] }
 
   try {
-    if (ONLY === 'shopify' || ONLY === 'both') {
-      result.shopify = await syncShopify(supabase, DAYS, CLIENT_FILTER, result.errors)
+    if (body.only === 'shopify' || body.only === 'both') {
+      result.shopify = await syncShopify(supabase, body.days, scope, result.errors)
     }
-    if (ONLY === 'meta' || ONLY === 'both') {
-      result.meta = await syncMeta(supabase, DAYS, CLIENT_FILTER, result.errors)
+    if (body.only === 'meta' || body.only === 'both') {
+      result.meta = await syncMeta(supabase, body.days, scope, result.errors)
     }
   } catch (e) {
     result.ok = false
-    result.errors.push(String(e?.message || e))
+    result.errors.push(e instanceof Error ? e.message : String(e))
   }
 
   result.duration_s = ((Date.now() - t0) / 1000).toFixed(1)
-  return new Response(JSON.stringify(result), {
-    headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-  })
+  return jsonResponse(result)
 }))
 
 // ============================================================================
 // SHOPIFY incremental — updated_at_min
 // ============================================================================
-async function syncShopify(supabase: any, days: number, clientFilter: string | null, errors: string[]) {
+async function syncShopify(supabase: any, days: number, scope: Scope, errors: string[]) {
   let q = supabase.from('agency_clients')
     .select('id,name,shopify_domain,shopify_access_token')
     .eq('shopify_status', 'connected')
-  if (clientFilter) q = q.eq('id', clientFilter)
+  if (scope.clientId) q = q.eq('id', scope.clientId)
+  if (scope.workspaceId) q = q.eq('workspace_id', scope.workspaceId)
   const { data: clients } = await q
   if (!clients?.length) return { total_clients: 0 }
 
@@ -80,7 +132,7 @@ async function syncShopify(supabase: any, days: number, clientFilter: string | n
 
   async function processOne(c: any) {
     try {
-      let path = `/admin/api/${SHOPIFY_API_VERSION}/orders.json?limit=250&status=any&updated_at_min=${encodeURIComponent(sinceISO)}`
+      let path: string | null = `/admin/api/${SHOPIFY_API_VERSION}/orders.json?limit=250&status=any&updated_at_min=${encodeURIComponent(sinceISO)}`
       let orders: any[] = []
       while (path) {
         const r: any = await shopifyREST(c.shopify_domain, c.shopify_access_token, path)
@@ -161,25 +213,32 @@ async function syncShopify(supabase: any, days: number, clientFilter: string | n
 // ============================================================================
 // META incremental
 // ============================================================================
-async function syncMeta(supabase: any, days: number, clientFilter: string | null, errors: string[]) {
-  const { data: conn } = await supabase.from('fb_connections')
-    .select('access_token').eq('status', 'connected')
-    .order('created_at', { ascending: false }).limit(1).single()
-  if (!conn?.access_token) { errors.push('Meta: no token'); return null }
-  const token = conn.access_token
-
-  const { data: accounts } = await supabase.from('dw_meta_accounts')
+async function syncMeta(supabase: any, days: number, scope: Scope, errors: string[]) {
+  let q = supabase.from('dw_meta_accounts')
     .select('account_id,name,client_id,ownership,status')
     .in('ownership', ['client', 'lever_internal'])
     .in('status', [1, 3])
+  if (scope.clientId) q = q.eq('client_id', scope.clientId)
+  const { data: accounts, error: accErr } = await q
+  if (accErr) { errors.push(`Meta: falha ao ler dw_meta_accounts (${accErr.message})`); return null }
   if (!accounts?.length) return { total_accounts: 0 }
 
-  const toSync = clientFilter
-    ? accounts.filter((a: any) => a.client_id === clientFilter)
+  // Workspace de cada loja: o token sai do perfil dono da conta NESSE workspace.
+  const clientIds = [...new Set(accounts.map((a: any) => a.client_id).filter(Boolean))]
+  const wsByClient = new Map<string, string>()
+  if (clientIds.length) {
+    const { data: stores, error: stErr } = await supabase.from('agency_clients')
+      .select('id,workspace_id').in('id', clientIds)
+    if (stErr) { errors.push(`Meta: falha ao ler lojas (${stErr.message})`); return null }
+    for (const s of (stores || [])) if (s.workspace_id) wsByClient.set(s.id, s.workspace_id)
+  }
+
+  const toSync = scope.workspaceId
+    ? accounts.filter((a: any) => a.client_id && wsByClient.get(a.client_id) === scope.workspaceId)
     : accounts
 
-  const until = new Date().toISOString().slice(0, 10)
-  const since = new Date(Date.now() - days * 86400 * 1000).toISOString().slice(0, 10)
+  const until = todayInBrazil()
+  const since = addDays(until, -days)
 
   let totalInsights = 0
   const byAccount: Record<string, number> = {}
@@ -190,47 +249,53 @@ async function syncMeta(supabase: any, days: number, clientFilter: string | null
 
   async function processOne(acc: any) {
     try {
-      const insightsPath = `${META_API}/act_${acc.account_id}/insights?level=ad&time_increment=1&time_range={"since":"${since}","until":"${until}"}&fields=ad_id,date_start,impressions,reach,clicks,unique_clicks,spend,cpm,cpc,ctr,frequency,actions,action_values&limit=500&access_token=${token}`
-      let url: string | null = insightsPath
-      let allRows: any[] = []
-      while (url) {
-        const r: any = await (await fetch(url)).json()
-        if (r.error) { errors.push(`Meta ${acc.name}: ${r.error.message}`); return }
-        for (const i of (r.data || [])) {
-          const acts: any[] = i.actions || []
-          const vals: any[] = i.action_values || []
-          const findAct = (n: string) => { const a = acts.find(x => x.action_type === n); return a ? parseInt(a.value) : 0 }
-          const findVal = (n: string) => { const a = vals.find(x => x.action_type === n); return a ? parseFloat(a.value) : 0 }
-          const purchases = findAct('purchase') || findAct('offsite_conversion.fb_pixel_purchase')
-          const purchasesValue = findVal('purchase') || findVal('offsite_conversion.fb_pixel_purchase')
-          const spend = parseFloat(i.spend || 0)
-          allRows.push({
-            entity_id: i.ad_id,
-            entity_type: 'ad',
-            account_id: acc.account_id,
-            client_id: acc.client_id,
-            date: i.date_start,
-            impressions: parseInt(i.impressions || 0),
-            reach: parseInt(i.reach || 0),
-            clicks: parseInt(i.clicks || 0),
-            unique_clicks: parseInt(i.unique_clicks || 0),
-            spend,
-            cpm: parseFloat(i.cpm || 0),
-            cpc: parseFloat(i.cpc || 0),
-            ctr: parseFloat(i.ctr || 0),
-            frequency: parseFloat(i.frequency || 0),
-            purchases,
-            purchases_value: purchasesValue,
-            add_to_carts: findAct('add_to_cart') || findAct('offsite_conversion.fb_pixel_add_to_cart'),
-            initiate_checkouts: findAct('initiate_checkout') || findAct('offsite_conversion.fb_pixel_initiate_checkout'),
-            landing_page_views: findAct('landing_page_view'),
-            video_views: findAct('video_view'),
-            roas: spend > 0 ? (purchasesValue / spend) : null,
-            cpa: purchases > 0 ? (spend / purchases) : null,
-          })
+      const ws = acc.client_id ? wsByClient.get(acc.client_id) : undefined
+      if (!ws) { errors.push(`Meta ${acc.name}: conta sem loja vinculada (dw_meta_accounts.client_id), sem perfil para usar.`); return }
+      const act = normalizeActId(acc.account_id)
+      const { token } = await getAccountToken(supabase, ws, act)
+
+      const page = await graphPaged<any>(token, `${act}/insights`, {
+        level: 'ad',
+        time_increment: 1,
+        time_range: JSON.stringify({ since, until }),
+        fields: 'ad_id,date_start,impressions,reach,clicks,unique_clicks,spend,cpm,cpc,ctr,frequency,actions,action_values',
+        limit: 500,
+      }, { maxPages: 50 })
+      if (page.truncated) errors.push(`Meta ${acc.name}: mais de 50 páginas; parte do período ficou de fora.`)
+
+      const allRows: any[] = page.data.map((i: any) => {
+        const acts: any[] = i.actions || []
+        const vals: any[] = i.action_values || []
+        const findAct = (n: string) => { const a = acts.find(x => x.action_type === n); return a ? parseInt(a.value) : 0 }
+        const findVal = (n: string) => { const a = vals.find(x => x.action_type === n); return a ? parseFloat(a.value) : 0 }
+        const purchases = findAct('purchase') || findAct('offsite_conversion.fb_pixel_purchase')
+        const purchasesValue = findVal('purchase') || findVal('offsite_conversion.fb_pixel_purchase')
+        const spend = parseFloat(i.spend || 0)
+        return {
+          entity_id: i.ad_id,
+          entity_type: 'ad',
+          account_id: acc.account_id,
+          client_id: acc.client_id,
+          date: i.date_start,
+          impressions: parseInt(i.impressions || 0),
+          reach: parseInt(i.reach || 0),
+          clicks: parseInt(i.clicks || 0),
+          unique_clicks: parseInt(i.unique_clicks || 0),
+          spend,
+          cpm: parseFloat(i.cpm || 0),
+          cpc: parseFloat(i.cpc || 0),
+          ctr: parseFloat(i.ctr || 0),
+          frequency: parseFloat(i.frequency || 0),
+          purchases,
+          purchases_value: purchasesValue,
+          add_to_carts: findAct('add_to_cart') || findAct('offsite_conversion.fb_pixel_add_to_cart'),
+          initiate_checkouts: findAct('initiate_checkout') || findAct('offsite_conversion.fb_pixel_initiate_checkout'),
+          landing_page_views: findAct('landing_page_view'),
+          video_views: findAct('video_view'),
+          roas: spend > 0 ? (purchasesValue / spend) : null,
+          cpa: purchases > 0 ? (spend / purchases) : null,
         }
-        url = r.paging?.next || null
-      }
+      })
       if (allRows.length) {
         // Batches of 200
         for (let i = 0; i < allRows.length; i += 200) {
@@ -394,11 +459,6 @@ function enrichLineItem(li: any) {
   }
 
   return { team, team_country: country, category: is_plus_size ? 'Plus size' : category, season, season_year, size, is_plus_size, ...props }
-}
-
-// Async wrapper porque transformShopifyOrder usa hashEmail (async)
-async function transformShopifyOrderAsync(order: any, clientId: string) {
-  return await transformShopifyOrder(order, clientId)
 }
 
 async function transformShopifyOrder(order: any, clientId: string) {

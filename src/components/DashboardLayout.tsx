@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { AdAccountSelector } from "@/components/AdAccountSelector";
+import { StoreAccountPicker } from "@/components/StoreAccountPicker";
 import { HeaderSlotProvider, HeaderSlotOutlet } from "@/components/HeaderSlot";
 import { NotificationBell } from "@/components/NotificationBell";
 import { ThemeToggle } from "@/components/ThemeToggle";
@@ -100,20 +101,22 @@ function DashboardContent({ children }: { children: React.ReactNode }) {
         // Skip if no workspace IDs (avoids 400 error with empty .in() array)
         if (workspaceIds.length === 0) return;
 
+        // Perfil a reconectar: marcado pelo servidor OU token longo vencido
+        // (o token vence em ~60 dias e as contas dele param de sincronizar).
+        // Só colunas sem token; cliente do portal não enxerga fb_connections (RLS).
+        const nowIso = new Date().toISOString();
         const { count, error: connError } = await supabase
           .from('fb_connections')
           .select('id', { count: 'exact', head: true })
           .in('workspace_id', workspaceIds)
-          .eq('status', 'reauth_required');
+          .or(`status.eq.reauth_required,and(status.eq.connected,expires_at.lt."${nowIso}")`);
 
         if (connError) {
-          console.warn('[DashboardLayout] fb_connections query error:', connError);
+          console.warn('[DashboardLayout] Falha ao checar perfis do Facebook:', connError.message);
           return;
         }
 
-        if (count && count > 0) {
-          setReauthRequired(true);
-        }
+        setReauthRequired(!!count && count > 0);
       } catch (err) {
         console.error("Failed to check connection health", err);
       }
@@ -154,6 +157,8 @@ function DashboardContent({ children }: { children: React.ReactNode }) {
             <div className="w-full max-w-sm shrink-0">
               <AdAccountSelector />
             </div>
+            {/* Loja com contas de mais de uma BM: escolhe a conta ativa */}
+            <StoreAccountPicker />
           </div>
           <div className="flex items-center gap-2 shrink-0">
             {/* Slot: páginas teleportam suas tabs pra cá — à direita, junto do sino */}

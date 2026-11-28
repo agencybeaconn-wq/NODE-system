@@ -244,6 +244,10 @@ serve(instrument("invite-team-member", async (req) => {
             role: role || 'operator',
             status: 'invited',
             invited_at: new Date().toISOString(),
+            // Convite novo = ainda não aceito. O trigger team_members_guard_self_update
+            // só deixa a própria pessoa se ativar com joined_at vazio; sem zerar aqui,
+            // um reconvite de quem já foi membro não poderia ser aceito.
+            joined_at: null,
             linked_client_id: linked_client_id || null,
             user_type: user_type || 'agency',
             user_id: targetId,

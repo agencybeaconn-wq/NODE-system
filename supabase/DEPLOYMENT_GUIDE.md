@@ -39,7 +39,6 @@ supabase functions deploy shopify-auth-start
 supabase functions deploy shopify-oauth-callback
 
 # Meta account functions
-supabase functions deploy list-ad-accounts
 supabase functions deploy list-pixels
 ```
 
@@ -121,11 +120,29 @@ Vá para Shopify Partners > Seu App:
 Após o deploy, você pode testar cada função:
 
 ### Testar sync-meta-campaigns:
+A anon key não basta: a função exige o JWT de alguém da agência (só lojas do
+workspace dele) ou chamada interna (service role no Authorization, ou o segredo
+interno `lever_mcp_internal_secret` no header `X-Internal-Auth`). O mesmo vale
+para `dw-daily-sync`.
 ```bash
 curl -X POST https://pxhmzpwvxvlwngjbjkrg.supabase.co/functions/v1/sync-meta-campaigns \
-  -H "Authorization: Bearer YOUR_ANON_KEY" \
+  -H "Authorization: Bearer JWT_DE_USUARIO_DA_AGENCIA" \
   -H "Content-Type: application/json" \
-  -d '{"force": true}'
+  -d '{"client_id": "uuid-da-loja", "days": 7}'
+```
+
+Cron (pg_cron + pg_net) chamando as funções de sync: mande o segredo do Vault.
+`dw-daily-sync` sobe sem verificação de JWT no gateway. `sync-meta-campaigns`
+sobe com verificação: nela o cron também precisa mandar
+`Authorization: Bearer <anon key>` (o gateway aceita; quem autoriza é o
+`X-Internal-Auth`).
+```sql
+select net.http_post(
+  url := public._edge_function_url('dw-daily-sync'),
+  headers := jsonb_build_object('Content-Type', 'application/json',
+                                'X-Internal-Auth', public._get_internal_secret()),
+  body := '{"days": 3}'::jsonb
+);
 ```
 
 ### Testar shopify-auth-start (no navegador):

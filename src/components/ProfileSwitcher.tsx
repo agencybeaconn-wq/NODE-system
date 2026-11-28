@@ -1,5 +1,3 @@
-import { useState, useEffect } from "react";
-import { supabase } from "@/integrations/supabase/client";
 import { useDashboard } from "@/contexts/DashboardContext";
 import {
     DropdownMenu,
@@ -9,61 +7,30 @@ import {
     DropdownMenuSeparator,
     DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
-import { Badge } from "@/components/ui/badge";
+import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import {
     Check,
     ChevronDown,
     Plus,
     Loader2,
-    Sparkles,
     User
 } from "lucide-react";
 import metaIcon from "@/assets/meta.svg";
-
-interface FBConnection {
-    id: string;
-    workspace_id: string;
-    profile_name: string;
-    fb_user_id: string;
-    is_patriarch: boolean;
-}
 
 interface ProfileSwitcherProps {
     isCollapsed?: boolean;
     userRole?: 'owner' | 'admin' | 'operator' | 'restricted';
 }
 
-const CachedAvatar = ({ fbUserId, initials, size = "h-9 w-9", photoMap, cacheFn }: {
-    fbUserId?: string;
-    initials: string;
-    size?: string;
-    photoMap: Record<string, string>;
-    cacheFn: (id: string, url: string) => void;
-}) => {
-    const photoUrl = fbUserId ? `https://graph.facebook.com/${fbUserId}/picture?type=normal` : null;
-    const cachedUrl = fbUserId ? photoMap[fbUserId] : null;
-
-    useEffect(() => {
-        if (photoUrl && !cachedUrl) {
-            // Pre-fetch and cache
-            const img = new Image();
-            img.onload = () => cacheFn(fbUserId!, photoUrl);
-            img.src = photoUrl;
-        }
-    }, [fbUserId, photoUrl, cachedUrl]);
-
-    return (
-        <Avatar className={size}>
-            <AvatarImage src={cachedUrl || photoUrl || undefined} />
-            <AvatarFallback className="bg-gradient-to-br from-blue-500 to-blue-600 text-white text-[10px]">
-                {initials}
-            </AvatarFallback>
-        </Avatar>
-    );
-};
-
-const MAX_PROFILES = 2; // Profile limit for current plan
+// Só iniciais: a foto do perfil exige token na Graph API, e o navegador
+// nunca fala com a Graph (token fica no servidor).
+const ProfileAvatar = ({ initials, size = "h-9 w-9" }: { initials: string; size?: string }) => (
+    <Avatar className={size}>
+        <AvatarFallback className="bg-gradient-to-br from-blue-500 to-blue-600 text-white text-[10px]">
+            {initials}
+        </AvatarFallback>
+    </Avatar>
+);
 
 export function ProfileSwitcher({ isCollapsed = false, userRole = 'owner' }: ProfileSwitcherProps) {
     const {
@@ -71,8 +38,6 @@ export function ProfileSwitcher({ isCollapsed = false, userRole = 'owner' }: Pro
         setSelectedProfileId,
         profiles,
         isLoading: isDashboardLoading,
-        profilePhotoMap,
-        cacheProfilePhoto
     } = useDashboard();
 
     // Only owners and admins can switch profiles
@@ -122,12 +87,9 @@ export function ProfileSwitcher({ isCollapsed = false, userRole = 'owner' }: Pro
     if (!canSwitchProfiles) {
         return (
             <div className="flex items-center gap-3 p-2">
-                <CachedAvatar
-                    fbUserId={selectedProfile?.fb_user_id}
+                <ProfileAvatar
                     initials={selectedProfile ? getInitials(selectedProfile.profile_name) : 'FB'}
                     size="h-8 w-8"
-                    photoMap={profilePhotoMap}
-                    cacheFn={cacheProfilePhoto}
                 />
                 {!isCollapsed && (
                     <div className="flex-1 min-w-0">
@@ -143,12 +105,9 @@ export function ProfileSwitcher({ isCollapsed = false, userRole = 'owner' }: Pro
         <DropdownMenu>
             <DropdownMenuTrigger className="w-full focus:outline-none rounded-none border-none">
                 <div className={`flex items-center gap-3 px-5 py-4 hover:bg-sidebar-accent transition-colors cursor-pointer ${isCollapsed ? 'justify-center' : ''}`}>
-                    <CachedAvatar
-                        fbUserId={selectedProfile?.fb_user_id}
+                    <ProfileAvatar
                         initials={selectedProfile ? getInitials(selectedProfile.profile_name) : 'FB'}
                         size="h-9 w-9"
-                        photoMap={profilePhotoMap}
-                        cacheFn={cacheProfilePhoto}
                     />
                     {!isCollapsed && (
                         <>
@@ -177,12 +136,9 @@ export function ProfileSwitcher({ isCollapsed = false, userRole = 'owner' }: Pro
                         className="cursor-pointer"
                     >
                         <div className="flex items-center gap-3 w-full">
-                            <CachedAvatar
-                                fbUserId={profile.fb_user_id}
+                            <ProfileAvatar
                                 initials={getInitials(profile.profile_name)}
                                 size="h-7 w-7"
-                                photoMap={profilePhotoMap}
-                                cacheFn={cacheProfilePhoto}
                             />
                             <span className="flex-1 truncate">{profile.profile_name}</span>
                             {profile.id === selectedProfileId && (
@@ -192,15 +148,14 @@ export function ProfileSwitcher({ isCollapsed = false, userRole = 'owner' }: Pro
                     </DropdownMenuItem>
                 ))}
                 <DropdownMenuSeparator />
-                {profiles.length < MAX_PROFILES && (
-                    <DropdownMenuItem
-                        onClick={() => window.location.href = '/connections?action=connect'}
-                        className="cursor-pointer text-primary py-2.5 font-bold"
-                    >
-                        <Plus className="h-5 w-5 mr-3" />
-                        Adicionar Perfil
-                    </DropdownMenuItem>
-                )}
+                {/* Limite de perfis é do plano (workspaces.max_fb_profiles), checado no servidor. */}
+                <DropdownMenuItem
+                    onClick={() => window.location.href = '/connections?action=connect'}
+                    className="cursor-pointer text-primary py-2.5 font-bold"
+                >
+                    <Plus className="h-5 w-5 mr-3" />
+                    Adicionar Perfil
+                </DropdownMenuItem>
                 <DropdownMenuItem
                     onClick={() => window.location.href = '/connections'}
                     className="cursor-pointer text-muted-foreground py-2.5"

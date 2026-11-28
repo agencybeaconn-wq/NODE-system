@@ -44,7 +44,7 @@ export interface Insight {
 }
 
 export const useInsights = () => {
-    const { selectedAccountId, selectedProfileId } = useDashboard();
+    const { selectedAccountId } = useDashboard();
     const { toast } = useToast();
     const [insights, setInsights] = useState<Insight[]>([]);
     const [isLoading, setIsLoading] = useState(true);
@@ -58,7 +58,7 @@ export const useInsights = () => {
             if (!session?.session?.access_token) return [];
 
             const { data, error } = await supabase.functions.invoke('scan-ad-comments', {
-                body: { adAccountId: selectedAccountId, fbConnectionId: selectedProfileId, limit: 30 }
+                body: { adAccountId: selectedAccountId, limit: 30 }
             });
 
             if (error || !data) {
@@ -120,7 +120,7 @@ export const useInsights = () => {
             console.error('[useInsights] Error fetching comment insights:', err);
             return [];
         }
-    }, [selectedAccountId, selectedProfileId]);
+    }, [selectedAccountId]);
 
     // Main fetch function
     const fetchInsights = useCallback(async () => {
@@ -137,7 +137,7 @@ export const useInsights = () => {
 
             // Fetch real-time insights from Meta API
             const { data, error } = await supabase.functions.invoke('generate-insights', {
-                body: { adAccountId: selectedAccountId, fbConnectionId: selectedProfileId },
+                body: { adAccountId: selectedAccountId },
             });
 
             if (error) {

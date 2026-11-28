@@ -1,194 +1,130 @@
-// @ts-ignore: Deno types
-import { instrument } from "../_shared/logger.ts";
-import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
-// @ts-ignore: Deno types
-import { createClient } from "https://esm.sh/@supabase/supabase-js@2.7.1";
+// Edge function: get-video-source
+// Descobre a URL do vídeo (source) e a miniatura de um vídeo/anúncio da Meta,
+// para preview. Exige login da agência. Com accountId usa o perfil dono da
+// conta; sem ele, o perfil padrão do workspace (_shared/meta.ts).
+import { instrument } from '../_shared/logger.ts'
+import { z } from 'https://esm.sh/zod@3.25.76'
+import {
+  createAdminClient,
+  errorResponse,
+  getAccountToken,
+  getWorkspaceToken,
+  graph,
+  handleCors,
+  jsonResponse,
+  metaZ,
+  parseBody,
+  requireAgency,
+} from '../_shared/meta.ts'
 
-const corsHeaders = {
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
-};
+const bodySchema = z
+  .object({
+    videoId: metaZ.objectId.nullish(),
+    adId: metaZ.objectId.nullish(),
+    creativeId: metaZ.objectId.nullish(),
+    accountId: metaZ.actId.nullish(),
+    workspace_id: metaZ.uuid.nullish(),
+  })
+  .refine((b) => !!b.videoId || !!b.adId || !!b.creativeId, { message: 'Informe videoId, adId ou creativeId.', path: ['videoId'] })
 
-/**
- * Edge Function: get-video-source
- * Fetches the streaming source URL for a Meta video
- * Adoptado do app Leverads.AI 2026-05-19.
- */
-serve(instrument("get-video-source", async (req: Request) => {
-    if (req.method === 'OPTIONS') {
-        return new Response('ok', { headers: corsHeaders });
+interface MetaVideo {
+  id?: string
+  source?: string
+  picture?: string
+  thumbnails?: { data?: { uri?: string }[] }
+  description?: string
+  title?: string
+}
+
+interface VideoResult {
+  source: string | null
+  picture: string | null
+  description: string | null
+  title: string | null
+}
+
+const VAZIO: VideoResult = { source: null, picture: null, description: null, title: null }
+
+function bestThumbnail(v: MetaVideo): string | null {
+  const list = v.thumbnails?.data ?? []
+  return list[list.length - 1]?.uri || v.picture || null
+}
+
+Deno.serve(instrument('get-video-source', async (req: Request) => {
+  const pre = handleCors(req)
+  if (pre) return pre
+
+  try {
+    const admin = createAdminClient()
+    const body = await parseBody(req, bodySchema)
+    const ctx = await requireAgency(req, admin, { workspaceId: body.workspace_id })
+    const { token } = body.accountId
+      ? await getAccountToken(admin, ctx.workspaceId, body.accountId)
+      : await getWorkspaceToken(admin, ctx.workspaceId)
+
+    // Estratégias em paralelo; falha de uma não derruba as outras.
+    const strategies: Promise<VideoResult>[] = []
+
+    if (body.videoId) {
+      strategies.push((async () => {
+        try {
+          const v = await graph<MetaVideo>(token, body.videoId!, { fields: 'source,picture,thumbnails,description,title' })
+          if (v.source) return { source: v.source, picture: bestThumbnail(v), description: v.description || null, title: v.title || null }
+        } catch { /* tenta as outras */ }
+        return VAZIO
+      })())
     }
 
-    try {
-        const { videoId, adId, creativeId, accountId } = await req.json();
-
-        if (!videoId && !adId && !creativeId) {
-            return new Response(
-                JSON.stringify({ error: 'videoId, adId, or creativeId is required' }),
-                { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-            );
-        }
-
-        console.log(`[GET-VIDEO-SOURCE] Request: videoId=${videoId}, adId=${adId}, accountId=${accountId}`);
-
-        // @ts-ignore: Deno global
-        const supabaseUrl = Deno.env.get('SUPABASE_URL') ?? '';
-        // @ts-ignore: Deno global
-        const supabaseServiceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '';
-        const supabase = createClient(supabaseUrl, supabaseServiceKey, { db: { schema: 'ads' } });
-
-        let accessToken: string | null = null;
-        let cleanAccountId: string | null = null;
-
-        if (accountId) {
-            cleanAccountId = accountId.replace(/^act_/i, '');
-            const { data: account } = await supabase
-                .from('ad_accounts')
-                .select('access_token')
-                .eq('id', `act_${cleanAccountId}`)
-                .single();
-
-            if (account?.access_token) {
-                accessToken = account.access_token;
+    if (body.adId) {
+      strategies.push((async () => {
+        try {
+          const ad = await graph<{
+            creative?: {
+              video_id?: string
+              body?: string
+              title?: string
+              object_story_spec?: {
+                link_data?: { description?: string; link_description?: string; caption?: string; name?: string }
+                video_data?: { video_id?: string; description?: string; title?: string; link_description?: string; caption?: string }
+              }
             }
-        }
-
-        if (!accessToken) {
-            const authHeader = req.headers.get('Authorization');
-            if (authHeader) {
-                const token = authHeader.replace('Bearer ', '');
-                const { data: { user } } = await supabase.auth.getUser(token);
-                if (user) {
-                    const { data: metaToken } = await supabase
-                        .from('meta_tokens')
-                        .select('access_token')
-                        .eq('user_id', user.id)
-                        .order('updated_at', { ascending: false })
-                        .limit(1)
-                        .single();
-                    if (metaToken?.access_token) {
-                        accessToken = metaToken.access_token;
-                    }
-                }
-            }
-        }
-
-        if (!accessToken) {
-            return new Response(
-                JSON.stringify({ error: 'Access token not found' }),
-                { status: 401, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-            );
-        }
-
-        let videoSource: string | null = null;
-        let videoPicture: string | null = null;
-
-        const getBestThumbnail = (data: any) => {
-            if (data.thumbnails?.data?.length > 0) {
-                return data.thumbnails.data[data.thumbnails.data.length - 1]?.uri || data.picture;
-            }
-            return data.picture;
-        };
-
-        const strategies: Promise<{ source: string | null, picture: string | null, description: string | null, title: string | null, name: string }>[] = [];
-
-        if (videoId) {
-            strategies.push((async () => {
-                try {
-                    const url = `https://graph.facebook.com/v24.0/${videoId}?fields=source,picture,thumbnails,description,title&access_token=${accessToken}`;
-                    const res = await fetch(url);
-                    const data = await res.json();
-                    if (data.source) {
-                        return { source: data.source, picture: getBestThumbnail(data), description: data.description || null, title: data.title || null, name: 'direct' };
-                    }
-                } catch (e) { /* ignore */ }
-                return { source: null, picture: null, description: null, title: null, name: 'direct' };
-            })());
-        }
-
-        if (adId) {
-            strategies.push((async () => {
-                try {
-                    const adUrl = `https://graph.facebook.com/v24.0/${adId}?fields=creative{video_id,body,title,object_story_spec{link_data{description,link_description,caption,name},video_data{video_id,description,title,link_description,caption}}}&access_token=${accessToken}`;
-                    const adRes = await fetch(adUrl);
-                    const adData = await adRes.json();
-                    const oss = adData.creative?.object_story_spec || {};
-                    const linkData = oss.link_data || {};
-                    const videoData = oss.video_data || {};
-                    const foundVideoId = adData.creative?.video_id || videoData.video_id;
-
-                    const foundDescription =
-                        linkData.description ||
-                        linkData.link_description ||
-                        linkData.caption ||
-                        videoData.description ||
-                        videoData.link_description ||
-                        videoData.caption ||
-                        adData.creative?.body ||
-                        null;
-                    const foundTitle = linkData.name || videoData.title || adData.creative?.title || null;
-
-                    if (foundVideoId) {
-                        const videoUrl = `https://graph.facebook.com/v24.0/${foundVideoId}?fields=source,picture,thumbnails&access_token=${accessToken}`;
-                        const videoRes = await fetch(videoUrl);
-                        const vData = await videoRes.json();
-                        if (vData.source) {
-                            return { source: vData.source, picture: getBestThumbnail(vData), description: foundDescription, title: foundTitle, name: 'via-ad' };
-                        }
-                    }
-                } catch (e) { /* ignore */ }
-                return { source: null, picture: null, description: null, title: null, name: 'via-ad' };
-            })());
-        }
-
-        if (videoId && cleanAccountId) {
-            strategies.push((async () => {
-                try {
-                    const searchUrl = `https://graph.facebook.com/v24.0/act_${cleanAccountId}/advideos?fields=id,source,picture,thumbnails,description,title&limit=50&access_token=${accessToken}`;
-                    const res = await fetch(searchUrl);
-                    const data = await res.json();
-                    const found = data.data?.find((v: any) => v.id === videoId);
-                    if (found?.source) {
-                        return { source: found.source, picture: getBestThumbnail(found), description: found.description || null, title: found.title || null, name: 'advideos' };
-                    }
-                } catch (e) { /* ignore */ }
-                return { source: null, picture: null, description: null, title: null, name: 'advideos' };
-            })());
-        }
-
-        let videoDescription: string | null = null;
-        let videoTitle: string | null = null;
-
-        if (strategies.length > 0) {
-            const results = await Promise.all(strategies);
-            for (const result of results) {
-                if (result.source) {
-                    videoSource = result.source;
-                    videoPicture = result.picture;
-                    videoDescription = result.description;
-                    videoTitle = result.title;
-                    break;
-                }
-            }
-        }
-
-        if (videoSource) {
-            return new Response(
-                JSON.stringify({ source: videoSource, picture: videoPicture, description: videoDescription, title: videoTitle, success: true }),
-                { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-            );
-        } else {
-            return new Response(
-                JSON.stringify({ source: null, picture: videoPicture, success: false, error: 'Video nao disponivel para preview' }),
-                { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-            );
-        }
-
-    } catch (error: any) {
-        console.error('[GET-VIDEO-SOURCE] Error:', error);
-        return new Response(
-            JSON.stringify({ error: error.message, success: false }),
-            { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-        );
+          }>(token, body.adId!, {
+            fields: 'creative{video_id,body,title,object_story_spec{link_data{description,link_description,caption,name},video_data{video_id,description,title,link_description,caption}}}',
+          })
+          const linkData = ad.creative?.object_story_spec?.link_data ?? {}
+          const videoData = ad.creative?.object_story_spec?.video_data ?? {}
+          const foundVideoId = ad.creative?.video_id || videoData.video_id
+          const description = linkData.description || linkData.link_description || linkData.caption
+            || videoData.description || videoData.link_description || videoData.caption || ad.creative?.body || null
+          const title = linkData.name || videoData.title || ad.creative?.title || null
+          if (foundVideoId && /^\d{1,32}$/.test(foundVideoId)) {
+            const v = await graph<MetaVideo>(token, foundVideoId, { fields: 'source,picture,thumbnails' })
+            if (v.source) return { source: v.source, picture: bestThumbnail(v), description, title }
+          }
+        } catch { /* tenta as outras */ }
+        return VAZIO
+      })())
     }
-}));
+
+    if (body.videoId && body.accountId) {
+      strategies.push((async () => {
+        try {
+          const list = await graph<{ data?: MetaVideo[] }>(token, `${body.accountId}/advideos`, {
+            fields: 'id,source,picture,thumbnails,description,title',
+            limit: 50,
+          })
+          const found = list.data?.find((v) => v.id === body.videoId)
+          if (found?.source) return { source: found.source, picture: bestThumbnail(found), description: found.description || null, title: found.title || null }
+        } catch { /* tenta as outras */ }
+        return VAZIO
+      })())
+    }
+
+    const results = await Promise.all(strategies)
+    const hit = results.find((r) => r.source)
+    if (hit) return jsonResponse({ ...hit, success: true })
+    return jsonResponse({ source: null, picture: null, success: false, error: 'Vídeo não disponível para preview.' })
+  } catch (err) {
+    return errorResponse(err, 'get-video-source')
+  }
+}))

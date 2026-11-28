@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
+import { getEdgeErrorMessage } from "@/lib/edgeError";
 
 export interface CustomAudience {
     id: string;
@@ -20,40 +21,19 @@ export function useCustomAudiences(accountId?: string) {
         queryFn: async (): Promise<CustomAudience[]> => {
             if (!accountId) return [];
 
-            console.log("🎯 [useCustomAudiences] Fetching custom audiences for:", accountId);
+            // Edge manage-custom-audiences: o token Meta é resolvido no servidor pela conta.
+            const { data, error } = await supabase.functions.invoke('manage-custom-audiences', {
+                body: { action: 'LIST', accountId }
+            });
 
-            // Get access token for the account
-            const { data: accountData } = await supabase
-                .from('ad_accounts')
-                .select('access_token')
-                .eq('id', accountId)
-                .maybeSingle();
+            if (error) throw new Error(await getEdgeErrorMessage(error, error.message));
+            if (data?.error) throw new Error(data.error);
 
-            if (!accountData?.access_token) {
-                console.warn('[useCustomAudiences] No access token found for account:', accountId);
-                return [];
-            }
-
-            // Format account ID for Meta API
-            const apiAccountId = accountId.startsWith('act_') ? accountId : `act_${accountId}`;
-
-            // Fetch custom audiences from Meta API - Note: approximate_count was removed in v24.0
-            const response = await fetch(
-                `https://graph.facebook.com/v24.0/${apiAccountId}/customaudiences?fields=id,name,subtype,description,time_created&limit=100&access_token=${accountData.access_token}`
-            );
-
-            if (!response.ok) {
-                const errorData = await response.json();
-                console.error('[useCustomAudiences] Meta API error:', errorData);
-                throw new Error(errorData.error?.message || 'Failed to fetch custom audiences');
-            }
-
-            const data = await response.json();
-
-            console.log("✅ [useCustomAudiences] Found audiences:", data.data?.length || 0);
-
-            if (data.data && Array.isArray(data.data)) {
-                return data.data.map((audience: any) => ({
+            // A LIST devolve públicos personalizados e salvos; na segmentação só entram os personalizados.
+            const audiences: any[] = Array.isArray(data?.audiences) ? data.audiences : [];
+            return audiences
+                .filter((audience) => audience.type === 'CUSTOM')
+                .map((audience) => ({
                     id: audience.id,
                     name: audience.name,
                     subtype: audience.subtype || 'CUSTOM',
@@ -61,10 +41,7 @@ export function useCustomAudiences(accountId?: string) {
                     description: audience.description,
                     time_created: audience.time_created,
                     delivery_status: audience.delivery_status
-                })) as CustomAudience[];
-            }
-
-            return [];
+                }));
         },
         enabled: !!accountId,
         staleTime: 1000 * 60 * 5, // 5 minutes cache

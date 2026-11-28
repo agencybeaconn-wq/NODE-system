@@ -1,276 +1,194 @@
-// @ts-ignore: Deno types
-import { instrument } from "../_shared/logger.ts";
-import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
-// @ts-ignore: Deno types
-import { createClient } from "https://esm.sh/@supabase/supabase-js@2.7.1";
-const corsHeaders = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type'
-};
-// 🔧 CACHE DURATION: 1 hour (in milliseconds)
-const CACHE_DURATION_MS = 60 * 60 * 1000;
-serve(instrument("get-ad-identities", async (req)=>{
-  if (req.method === 'OPTIONS') {
-    return new Response(null, {
-      headers: corsHeaders
-    });
-  }
+// Edge function: get-ad-identities
+// Lista as páginas do Facebook e contas do Instagram que podem assinar anúncios
+// de uma conta. Exige login da agência; o token é o do perfil dono da conta
+// (_shared/meta.ts), nunca vem do body.
+// Token de página é usado só aqui dentro (para achar o Instagram ligado à
+// página) e NUNCA vai na resposta nem no cache.
+import { instrument } from '../_shared/logger.ts'
+import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
+import { z } from 'https://esm.sh/zod@3.25.76'
+import {
+  createAdminClient,
+  errorResponse,
+  getAccountToken,
+  graph,
+  handleCors,
+  jsonResponse,
+  metaZ,
+  parseBody,
+  requireAgency,
+} from '../_shared/meta.ts'
+
+// Cache de 1 hora por conta.
+const CACHE_DURATION_MS = 60 * 60 * 1000
+
+const bodySchema = z.object({
+  accountId: metaZ.actId,
+  forceRefresh: z.boolean().optional(),
+  workspace_id: metaZ.uuid.nullish(),
+})
+
+interface MetaIg {
+  id?: string
+  username?: string
+  name?: string
+  profile_picture_url?: string
+}
+
+interface MetaPage {
+  id?: string
+  name?: string
+  picture?: { data?: { url?: string } }
+  access_token?: string
+  instagram_business_account?: MetaIg
+}
+
+interface PageOut {
+  id: string
+  name: string | undefined
+  picture_url: string | undefined
+}
+
+interface IgOut {
+  id: string
+  name: string
+  username: string
+  picture_url: string | undefined
+  page_id_vinculada: string | null
+  is_page_backed: boolean
+}
+
+const PAGE_FIELDS = 'name,picture{url},access_token,instagram_business_account{id,username,profile_picture_url}'
+
+/** Lista opcional: erro vira lista vazia (as estratégias se complementam). */
+async function safeList<T>(token: string, path: string, params: Record<string, string | number>): Promise<T[]> {
   try {
-    console.log(`🚀 [GET_IDENTITIES] Request received.`);
-    // @ts-ignore
-    const supabaseUrl = Deno.env.get("SUPABASE_URL") ?? "";
-    // @ts-ignore
-    const supabaseKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
-    const supabase = createClient(supabaseUrl, supabaseKey, {
-      db: {
-        schema: 'ads'
+    return (await graph<{ data?: T[] }>(token, path, params)).data ?? []
+  } catch (err) {
+    console.warn(`[get-ad-identities] ${path.split('/').pop()} falhou:`, err instanceof Error ? err.message : String(err))
+    return []
+  }
+}
+
+Deno.serve(instrument('get-ad-identities', async (req: Request) => {
+  const pre = handleCors(req)
+  if (pre) return pre
+
+  try {
+    const admin = createAdminClient()
+    const body = await parseBody(req, bodySchema)
+    const ctx = await requireAgency(req, admin, { workspaceId: body.workspace_id })
+    const { token } = await getAccountToken(admin, ctx.workspaceId, body.accountId)
+    const accountId = body.accountId
+
+    // Cache no schema 'ads' (fora do escopo desta mudança); falha só gera aviso.
+    const ads = createClient(Deno.env.get('SUPABASE_URL') ?? '', Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '', {
+      db: { schema: 'ads' },
+      auth: { persistSession: false },
+    })
+
+    if (!body.forceRefresh) {
+      const { data: cached } = await ads
+        .from('identity_cache')
+        .select('pages, instagram_accounts, cached_at')
+        .eq('ad_account_id', accountId)
+        .maybeSingle()
+      if (cached && Date.now() - new Date(cached.cached_at).getTime() < CACHE_DURATION_MS) {
+        // Remove access_token de páginas gravadas por versões antigas.
+        const pages = ((cached.pages ?? []) as (PageOut & { access_token?: string })[]).map(({ access_token: _t, ...p }) => p)
+        return jsonResponse({ success: true, pages, instagramAccounts: cached.instagram_accounts || [], cached: true })
       }
-    });
-    let body;
-    try {
-      body = await req.json();
-    } catch (e) {
-      throw new Error("Invalid JSON body.");
     }
-    let { accountId, accessToken, userId: bodyUserId, forceRefresh } = body;
-    // Token Resolution
-    if (!accessToken) {
-      console.log("🔍 [GET_IDENTITIES] Token não fornecido, buscando no banco...");
-      let userId = bodyUserId || null;
-      if (!userId) {
-        const authHeader = req.headers.get('Authorization');
-        if (authHeader) {
-          const jwt = authHeader.replace('Bearer ', '').trim();
-          if (jwt) {
-            const { data: { user }, error: userError } = await supabase.auth.getUser(jwt);
-            if (user) {
-              userId = user.id;
-            }
-          }
+
+    const pagesMap = new Map<string, PageOut>()
+    const pageTokens = new Map<string, string>()
+    const igMap = new Map<string, IgOut>()
+
+    const addInstagram = (ig: MetaIg, linkedPageId: string | null = null, isPageBacked = false) => {
+      if (!ig.id) return
+      const displayName = ig.username || ig.name || `Instagram ${ig.id.slice(-6)}`
+      const existing = igMap.get(ig.id)
+      if (existing) {
+        if (linkedPageId && !existing.page_id_vinculada) existing.page_id_vinculada = linkedPageId
+        if (isPageBacked) existing.is_page_backed = true
+        if (ig.profile_picture_url && !existing.picture_url) existing.picture_url = ig.profile_picture_url
+        if ((ig.username || ig.name) && existing.name.startsWith('Instagram ')) {
+          existing.name = displayName
+          existing.username = displayName
         }
+        return
       }
-      if (!userId) {
-        throw new Error("Não foi possível identificar o usuário. Reautentique-se.");
-      }
-      const { data: tokenData, error: tokenError } = await supabase.from('meta_tokens').select('access_token').eq('user_id', userId).eq('status', 'connected').order('updated_at', {
-        ascending: false
-      }).limit(1).single();
-      if (tokenError || !tokenData) {
-        throw new Error("Conta Meta Ads não conectada. Por favor, vá em Conexões e reconecte sua conta.");
-      }
-      accessToken = tokenData.access_token;
-      bodyUserId = userId;
-    }
-    if (!accessToken) throw new Error("Token de acesso não identificado.");
-    const cleanAccountId = accountId.replace(/^act_/i, '');
-    const formattedAccountId = `act_${cleanAccountId}`;
-    // 🔧 CHECK CACHE FIRST
-    if (!forceRefresh) {
-      console.log(`🔍 [GET_IDENTITIES] Checking cache for account ${formattedAccountId}...`);
-      const { data: cached, error: cacheError } = await supabase.from('identity_cache').select('pages, instagram_accounts, cached_at').eq('ad_account_id', formattedAccountId).single();
-      if (cached && !cacheError) {
-        const cachedAt = new Date(cached.cached_at).getTime();
-        const now = Date.now();
-        if (now - cachedAt < CACHE_DURATION_MS) {
-          console.log(`✅ [GET_IDENTITIES] Returning CACHED data (age: ${Math.round((now - cachedAt) / 1000 / 60)} min)`);
-          return new Response(JSON.stringify({
-            success: true,
-            pages: cached.pages || [],
-            instagramAccounts: cached.instagram_accounts || [],
-            cached: true
-          }), {
-            headers: {
-              ...corsHeaders,
-              'Content-Type': 'application/json'
-            }
-          });
-        } else {
-          console.log(`⏰ [GET_IDENTITIES] Cache expired, refreshing...`);
-        }
-      }
-    } else {
-      console.log(`🔄 [GET_IDENTITIES] Force refresh requested, skipping cache.`);
-    }
-    console.log(`🔎 Identities Scan initiated for account: ${formattedAccountId}`);
-    let pagesMap = new Map();
-    let instagramMap = new Map();
-    // 0. Get Business ID for the Ad Account
-    let businessId = null;
-    try {
-      const accResp = await fetch(`https://graph.facebook.com/v24.0/${formattedAccountId}?fields=business,name&access_token=${accessToken}`);
-      const accData = await accResp.json();
-      businessId = accData.business?.id || null;
-    } catch (e) {
-      console.warn(`⚠️ [GET_IDENTITIES] Failed to fetch account business details:`, e);
-    }
-    const addInstagram = (ig, vinculadaPageId, isPageBacked = false)=>{
-      if (!ig.id) return;
-      // 🔧 FIX: Use ID as fallback name when username/name are undefined
-      const displayName = ig.username || ig.name || `Instagram ${ig.id.slice(-6)}`;
-      if (instagramMap.has(ig.id)) {
-        const existing = instagramMap.get(ig.id);
-        if (vinculadaPageId && !existing.page_id_vinculada) existing.page_id_vinculada = vinculadaPageId;
-        if (isPageBacked) existing.is_page_backed = true;
-        if (ig.profile_picture_url && !existing.picture_url) existing.picture_url = ig.profile_picture_url;
-        // Update name if we now have a better one (not ID-based)
-        if ((ig.username || ig.name) && existing.name?.startsWith('Instagram ')) {
-          existing.name = displayName;
-          existing.username = displayName;
-        }
-        instagramMap.set(ig.id, existing);
-        return;
-      }
-      instagramMap.set(ig.id, {
+      igMap.set(ig.id, {
         id: ig.id,
         name: displayName,
         username: displayName,
         picture_url: ig.profile_picture_url,
-        page_id_vinculada: vinculadaPageId,
-        is_page_backed: isPageBacked
-      });
-    };
-    const addPage = (p)=>{
-      if (!p.id || pagesMap.has(p.id)) return;
-      pagesMap.set(p.id, {
-        id: p.id,
-        name: p.name,
-        picture_url: p.picture?.data?.url || p.picture_url,
-        access_token: p.access_token
-      });
-      if (p.instagram_business_account) {
-        addInstagram(p.instagram_business_account, p.id, false);
-      }
-    };
-    // ==============================================
-    // 1. FETCH PAGES (Combined: User + Business)
-    // ==============================================
-    console.log(`📌 [STEP 1] Fetching Pages...`);
-    // User pages
-    try {
-      const url = `https://graph.facebook.com/v24.0/me/accounts?fields=name,picture{url},access_token,instagram_business_account{id,username,profile_picture_url}&access_token=${accessToken}&limit=200`;
-      const resp = await fetch(url);
-      const data = await resp.json();
-      if (data.data) data.data.forEach((p)=>addPage(p));
-    } catch (e) {
-      console.error(`❌ [STEP 1] me/accounts failed:`, e);
+        page_id_vinculada: linkedPageId,
+        is_page_backed: isPageBacked,
+      })
     }
-    // Business pages (if businessId available)
-    if (businessId) {
+
+    const addPage = (p: MetaPage) => {
+      if (!p.id || pagesMap.has(p.id)) return
+      pagesMap.set(p.id, { id: p.id, name: p.name, picture_url: p.picture?.data?.url })
+      if (p.access_token) pageTokens.set(p.id, p.access_token)
+      if (p.instagram_business_account) addInstagram(p.instagram_business_account, p.id, false)
+    }
+
+    // 0) BM da conta.
+    let businessId: string | null = null
+    try {
+      businessId = (await graph<{ business?: { id?: string } }>(token, accountId, { fields: 'business,name' })).business?.id ?? null
+    } catch (err) {
+      console.warn('[get-ad-identities] não leu a BM da conta:', err instanceof Error ? err.message : String(err))
+    }
+
+    // 1) Páginas do perfil e da BM.
+    ;(await safeList<MetaPage>(token, 'me/accounts', { fields: PAGE_FIELDS, limit: 200 })).forEach(addPage)
+    if (businessId && /^\d{1,32}$/.test(businessId)) {
+      const [owned, client] = await Promise.all([
+        safeList<MetaPage>(token, `${businessId}/owned_pages`, { fields: PAGE_FIELDS, limit: 200 }),
+        safeList<MetaPage>(token, `${businessId}/client_pages`, { fields: PAGE_FIELDS, limit: 200 }),
+      ])
+      owned.forEach(addPage)
+      client.forEach(addPage)
+    }
+
+    // 2) Instagram ligado à página (precisa do token da página).
+    await Promise.all([...pageTokens.entries()].map(async ([pageId, pageToken]) => {
       try {
-        const [ownedRes, clientRes] = await Promise.all([
-          fetch(`https://graph.facebook.com/v24.0/${businessId}/owned_pages?fields=name,picture{url},access_token,instagram_business_account{id,username,profile_picture_url}&access_token=${accessToken}&limit=200`),
-          fetch(`https://graph.facebook.com/v24.0/${businessId}/client_pages?fields=name,picture{url},access_token,instagram_business_account{id,username,profile_picture_url}&access_token=${accessToken}&limit=200`)
-        ]);
-        const ownedData = await ownedRes.json();
-        const clientData = await clientRes.json();
-        if (ownedData.data) ownedData.data.forEach((p)=>addPage(p));
-        if (clientData.data) clientData.data.forEach((p)=>addPage(p));
-      } catch (e) {
-        console.error(`❌ [STEP 1] Business pages failed:`, e);
-      }
-    }
-    // ==============================================
-    // 2. FETCH PAGE-BACKED INSTAGRAMS (Ad-Ready Actors)
-    // 🔧 OPTIMIZED: Only fetch if we have pages
-    // ==============================================
-    if (pagesMap.size > 0) {
-      console.log(`📌 [STEP 2] Scanning ${pagesMap.size} pages for Ad-Ready Instagram Actors...`);
-      const pageActorPromises = Array.from(pagesMap.values()).map(async (p)=>{
-        if (!p.access_token || !p.id) return;
-        try {
-          const actorUrl = `https://graph.facebook.com/v24.0/${p.id}?fields=page_backed_instagram_accounts{id,username,profile_picture_url}&access_token=${p.access_token}`;
-          const actorResp = await fetch(actorUrl);
-          const actorData = await actorResp.json();
-          if (actorData.page_backed_instagram_accounts?.data) {
-            actorData.page_backed_instagram_accounts.data.forEach((ig)=>addInstagram(ig, p.id, true));
-          }
-        } catch (err) {}
-      });
-      await Promise.all(pageActorPromises);
-    }
-    // ==============================================
-    // 3. FETCH INSTAGRAMS FROM BUSINESS (SIMPLIFIED)
-    // 🔧 OPTIMIZED: Only use ONE endpoint per BM (owned_instagram_accounts)
-    // 🔧 REMOVED: Redundant instagram_accounts call (reduces 50% of IG calls)
-    // ==============================================
-    console.log(`📌 [STEP 3] Scanning Business Managers for Instagram accounts...`);
-    try {
-      const bmsResp = await fetch(`https://graph.facebook.com/v24.0/me/businesses?limit=20&access_token=${accessToken}`);
-      const bmsData = await bmsResp.json();
-      if (bmsData.data) {
-        // 🔧 OPTIMIZED: Limit to 5 BMs to reduce API calls significantly
-        const bms = bmsData.data.slice(0, 5);
-        console.log(`   Scanning ${bms.length} Business Managers (limited from ${bmsData.data.length})...`);
-        const bmPromises = bms.map(async (bm)=>{
-          try {
-            // 🔧 OPTIMIZED: Only call owned_instagram_accounts (removed instagram_accounts)
-            // 🔧 FIX: Added id to fields to ensure we always have it
-            const owned = await fetch(`https://graph.facebook.com/v24.0/${bm.id}/owned_instagram_accounts?fields=id,username,profile_picture_url&limit=50&access_token=${accessToken}`).then((r)=>r.json()).catch(()=>({}));
-            if (owned.data) owned.data.forEach((ig)=>addInstagram(ig));
-          } catch (err) {}
-        });
-        await Promise.all(bmPromises);
-      }
-    } catch (e) {
-      console.warn(`   Failed Step 3:`, e);
-    }
-    // ==============================================
-    // 4. FETCH INSTAGRAMS FROM CURRENT AD ACCOUNT ONLY
-    // 🔧 OPTIMIZED: Only scan the current account, not ALL accounts
-    // ==============================================
-    console.log(`📌 [STEP 4] Checking connected IGs for current Ad Account...`);
-    try {
-      const igUrl = `https://graph.facebook.com/v24.0/${formattedAccountId}/connected_instagram_accounts?fields=id,username,profile_picture_url&access_token=${accessToken}`;
-      const igResp = await fetch(igUrl);
-      const igData = await igResp.json();
-      if (igData.data) {
-        igData.data.forEach((ig)=>addInstagram(ig));
-      }
-    } catch (e) {
-      console.warn(`   Failed Step 4:`, e);
-    }
-    // 🔧 REMOVED OLD STEP 4 (Page-IG Link Verification)
-    // This was causing N+1 API calls for each page - redundant after STEP 2
-    const pages = Array.from(pagesMap.values());
-    const instagramAccounts = Array.from(instagramMap.values());
-    console.log(`🏁 [FINAL] Found ${pages.length} Pages, ${instagramAccounts.length} Instagram Accounts.`);
-    // 🔧 CACHE THE RESULTS
-    try {
-      await supabase.from('identity_cache').upsert({
-        ad_account_id: formattedAccountId,
-        user_id: bodyUserId,
-        pages: pages,
-        instagram_accounts: instagramAccounts,
-        cached_at: new Date().toISOString()
-      }, {
-        onConflict: 'ad_account_id'
-      });
-      console.log(`💾 [GET_IDENTITIES] Results cached successfully.`);
-    } catch (cacheErr) {
-      console.warn(`⚠️ [GET_IDENTITIES] Failed to cache results:`, cacheErr);
-    }
-    return new Response(JSON.stringify({
-      success: true,
+        const res = await graph<{ page_backed_instagram_accounts?: { data?: MetaIg[] } }>(pageToken, pageId, {
+          fields: 'page_backed_instagram_accounts{id,username,profile_picture_url}',
+        })
+        res.page_backed_instagram_accounts?.data?.forEach((ig) => addInstagram(ig, pageId, true))
+      } catch { /* página sem Instagram ligado */ }
+    }))
+
+    // 3) Instagram das BMs do perfil (até 5 BMs).
+    const bms = await safeList<{ id: string }>(token, 'me/businesses', { limit: 20 })
+    await Promise.all(bms.slice(0, 5).filter((bm) => /^\d{1,32}$/.test(bm.id)).map(async (bm) => {
+      ;(await safeList<MetaIg>(token, `${bm.id}/owned_instagram_accounts`, { fields: 'id,username,profile_picture_url', limit: 50 }))
+        .forEach((ig) => addInstagram(ig))
+    }))
+
+    // 4) Instagram ligado à própria conta.
+    ;(await safeList<MetaIg>(token, `${accountId}/connected_instagram_accounts`, { fields: 'id,username,profile_picture_url' }))
+      .forEach((ig) => addInstagram(ig))
+
+    const pages = [...pagesMap.values()]
+    const instagramAccounts = [...igMap.values()]
+
+    const { error: cacheErr } = await ads.from('identity_cache').upsert({
+      ad_account_id: accountId,
+      user_id: ctx.userId,
       pages,
-      instagramAccounts,
-      cached: false
-    }), {
-      headers: {
-        ...corsHeaders,
-        'Content-Type': 'application/json'
-      }
-    });
-  } catch (error) {
-    console.error("❌ [FATAL ERROR]:", error);
-    return new Response(JSON.stringify({
-      success: false,
-      error: error.message
-    }), {
-      status: 200,
-      headers: {
-        ...corsHeaders,
-        'Content-Type': 'application/json'
-      }
-    });
+      instagram_accounts: instagramAccounts,
+      cached_at: new Date().toISOString(),
+    }, { onConflict: 'ad_account_id' })
+    if (cacheErr) console.warn('[get-ad-identities] não gravou o cache:', cacheErr.message)
+
+    return jsonResponse({ success: true, pages, instagramAccounts, cached: false })
+  } catch (err) {
+    return errorResponse(err, 'get-ad-identities')
   }
-}));
+}))

@@ -1259,25 +1259,6 @@
         "add_new_account": "Conectar Nova Conta",
         "title": "Integrações",
         "subtitle": "Conecte suas contas de anúncios e outras plataformas para uma visão completa.",
-        "fb_profiles": {
-            "title": "Perfis Facebook Conectados",
-            "description": "Gerencie suas campanhas, públicos e criativos do Facebook e Instagram.",
-            "connect_button": "Conectar",
-            "profile_count": "Perfis ({{count}}/{{total}})",
-            "add_button": "Adicionar Perfil",
-            "add_another": "Adicionar outro perfil",
-            "empty": {
-                "title": "Nenhum perfil conectado",
-                "desc": "Conecte um perfil do Facebook para gerenciar seus anúncios com inteligência.",
-                "button": "Conectar Primeiro Perfil",
-                "prompt": "Conecte seu perfil para começar e gerencie seus anúncios."
-            },
-            "main": "Principal",
-            "make_main": "Tornar Principal",
-            "expired": "Expirado",
-            "blocked": "Blocked",
-            "renew": "Renovar"
-        },
         "whatsapp": {
             "title": "WhatsApp",
             "description": "Conecte seu WhatsApp para centralizar suas conversas.",
@@ -1309,39 +1290,6 @@
             "disconnected": "Shopify desconectado",
             "sync_success": "✅ Sincronização concluída",
             "sync_error": "Erro ao sincronizar"
-        },
-        "wizard": {
-            "title": "Adicionar Contas",
-            "select_bm": "Selecionar Gerenciador de Negócios",
-            "accounts_in": "Contas em {{name}}",
-            "configure_defaults": "Configurar Ativos Padrão",
-            "loading_meta": "Carregando dados do Meta...",
-            "already_added": "Já adicionada",
-            "continue_selected": "Continuar ({{count}} selecionadas)",
-            "back": "Voltar",
-            "syncing_assets": "Sincronizando ativos...",
-            "type": "Tipo",
-            "default_page": "Página Padrão",
-            "default_instagram": "Instagram Padrão",
-            "default_pixel": "Pixel Padrão",
-            "default_url": "URL Padrão",
-            "lead_form": "Formulário de Leads",
-            "select_placeholder": "Selecione...",
-            "select_form_placeholder": "Selecione o formulário...",
-            "save_and_finish": "Salvar Todas e Finalizar",
-            "toasts": {
-                "configured": "✅ Contas Configuradas!",
-                "accounts_added": "{{count}} contas adicionadas.",
-                "create_workspace": "Não foi possível criar o workspace",
-                "token_not_returned": "Token não retornado",
-                "wizard_start": "Erro ao iniciar o assistente",
-                "get_token": "Não foi possível obter o token",
-                "no_profile": "Nenhum perfil Facebook conectado",
-                "connect_first": "Vá em Conexões para conectar seu perfil primeiro.",
-                "token_error": "Não foi possível obter o token",
-                "fetch_error": "Erro ao buscar contas",
-                "save_error": "Erro ao salvar"
-            }
         },
         "google_ads": {
             "desc": "Conecte sua conta do Google Ads para unificar seus relatórios.",

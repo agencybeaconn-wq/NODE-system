@@ -9,6 +9,7 @@ import { useDashboard } from "@/contexts/DashboardContext";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { useTranslation } from "react-i18next";
+import { getEdgeErrorMessage } from "@/lib/edgeError";
 
 // Interfaces
 interface MetaAsset {
@@ -106,19 +107,12 @@ export function UnifiedCreativeSelector({
         queryFn: async () => {
             if (!selectedAccountId) return [];
 
-            const { data: accountData } = await supabase
-                .from('ad_accounts')
-                .select('access_token')
-                .eq('id', selectedAccountId)
-                .single();
-
-            if (!accountData?.access_token) throw new Error("Access token not found.");
-
+            // O token Meta é resolvido no servidor pela conta.
             const { data, error } = await supabase.functions.invoke('manage-meta-assets', {
-                body: { accountId: selectedAccountId, action: 'LIST', accessToken: accountData.access_token }
+                body: { accountId: selectedAccountId, action: 'LIST' }
             });
 
-            if (error || data.error) throw new Error(error?.message || data.error);
+            if (error || data?.error) throw new Error(error ? await getEdgeErrorMessage(error, error.message) : data.error);
 
             return data.data as MetaAsset[];
         },

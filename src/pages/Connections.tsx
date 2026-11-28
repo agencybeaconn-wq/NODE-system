@@ -1,10 +1,28 @@
 import { useState, useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import { useSearchParams } from "react-router-dom";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import { Loader2, Plus, Trash2, Crown, User, AlertTriangle, AlertCircle, CheckCircle2, Store, ExternalLink, MessageCircle, QrCode, RefreshCw, Zap, Unlink, Phone, Calendar, HardDrive, Video } from "lucide-react";
+import { Loader2, Plus, Crown, KeyRound, User, AlertTriangle, AlertCircle, CheckCircle2, Store, ExternalLink, MessageCircle, QrCode, RefreshCw, Zap, Unlink, Phone, Calendar, HardDrive, Video } from "lucide-react";
 import { supabase } from "@/integrations/supabase/client";
 import { useToast } from "@/hooks/use-toast";
 import { Input } from "@/components/ui/input";
@@ -13,236 +31,584 @@ import metaIcon from "@/assets/meta.svg";
 import googleAdsIcon from "@/assets/google-ads.svg";
 import shopifyIcon from "@/assets/shopify.svg";
 import { useDashboard } from "@/contexts/DashboardContext";
+import { usePermissions } from "@/contexts/PermissionsContext";
 import { IntegrationCard } from "@/components/ui/IntegrationCard";
 import { cn } from "@/lib/utils";
 import { GoogleIntegrationService } from "@/services/googleIntegrationService";
+import { getEdgeErrorMessage } from "@/lib/edgeError";
 
-// FB Profiles Section Component - Wrapped in IntegrationCard
+// ─────────────────────────── Meta Ads: perfis do Facebook (multi-BM) ───────────────────────────
+// Tudo passa pelas edges: meta-connections (conectar o app por token, listar,
+// atualizar contas, desconectar, definir padrão) e meta-oauth-start (login pelo
+// Facebook, só com VITE_META_OAUTH_ENABLED='true'). O navegador nunca lê token
+// de volta nem grava em fb_connections/ad_accounts: o token digitado vive só no
+// state do diálogo até o envio.
+
+// Login pelo Facebook (OAuth) desligado por padrão: a conexão é por token do app.
+const META_OAUTH_ENABLED = import.meta.env.VITE_META_OAUTH_ENABLED === "true";
+
+// Mesmo formato que a edge valida (lá é a regra; aqui é só para orientar a digitação).
+const META_TOKEN_RE = /^[A-Za-z0-9_\-|]{40,600}$/;
+
+type MetaProfileStatus = "connected" | "disconnected" | "expired";
+
+interface MetaProfile {
+  id: string;
+  name: string;
+  fb_user_id: string | null;
+  status: MetaProfileStatus | string;
+  expires_at: string | null;
+  is_default: boolean;
+  created_at: string | null;
+  accounts: number;
+  businesses: { id: string | null; name: string | null; accounts: number }[];
+}
+
+interface MetaProfilesList {
+  profiles: MetaProfile[];
+  max_profiles: number;
+  connected_count: number;
+  accounts_without_profile: number;
+}
+
+interface ConnectTokenResult {
+  ok: boolean;
+  connection_id: string;
+  profile_name: string;
+  is_default: boolean;
+  accounts: { found: number; linked: number; keptOther: number; truncated: boolean } | null;
+  warning?: string;
+}
+
+type RefreshResult =
+  | { connection_id: string; name: string; ok: true; result: { found: number; linked: number; keptOther: number; truncated: boolean } }
+  | { connection_id: string; name: string; ok: false; error: string };
+
+// Códigos fixos devolvidos pelo fb-oauth-callback em ?meta=error&motivo=...
+const META_OAUTH_ERRORS: Record<string, string> = {
+  desativado: "Login pelo Facebook desativado neste ambiente. Use a conexão por token do app.",
+  cancelado: "A conexão foi cancelada no Facebook.",
+  link_invalido: "O link de conexão expirou, já foi usado ou é inválido. Clique em conectar de novo.",
+  config: "A integração com o Facebook não está configurada no servidor.",
+  codigo_invalido: "O Facebook devolveu um código inválido. Tente de novo.",
+  troca_token: "O Facebook recusou a autorização. Tente de novo.",
+  perfil: "Não foi possível ler os dados do perfil no Facebook.",
+  sem_acesso: "Seu usuário não tem permissão para conectar perfis neste workspace.",
+  limite: "O limite de perfis conectados deste workspace foi atingido. Desconecte um perfil antes.",
+  salvar: "Não foi possível salvar o perfil. Tente de novo.",
+  interno: "Erro inesperado ao conectar o perfil. Tente de novo.",
+};
+
 const FBProfilesSection = () => {
-  const [profiles, setProfiles] = useState<any[]>([]);
-  const [workspace, setWorkspace] = useState<any>(null);
-  const [isLoading, setIsLoading] = useState(true);
-  const { t, i18n } = useTranslation();
   const { toast } = useToast();
-  const { refreshProfiles } = useDashboard();
+  const { workspaceId, refreshProfiles } = useDashboard();
   const [searchParams, setSearchParams] = useSearchParams();
+  const [list, setList] = useState<MetaProfilesList | null>(null);
+  const [isLoading, setIsLoading] = useState(true);
+  const [isConnecting, setIsConnecting] = useState(false);
+  // id do perfil em ação, ou "all" para atualizar todos.
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [toDisconnect, setToDisconnect] = useState<MetaProfile | null>(null);
+  // Conexão por token do app: só dono/admin (a edge confere de novo).
+  const { isAdmin, isLoading: isLoadingPermissions } = usePermissions();
+  const [tokenDialogOpen, setTokenDialogOpen] = useState(false);
+  const [tokenValue, setTokenValue] = useState("");
+  const [isSavingToken, setIsSavingToken] = useState(false);
 
-  // Handle OAuth callback success/error from URL params
-  useEffect(() => {
-    const metaStatus = searchParams.get('meta');
-    const metaName = searchParams.get('name');
-    const errorParam = searchParams.get('error');
+  const invokeConnections = async <T,>(body: Record<string, unknown>): Promise<T> => {
+    const { data, error } = await supabase.functions.invoke("meta-connections", {
+      body: { ...body, ...(workspaceId ? { workspace_id: workspaceId } : {}) },
+    });
+    if (error) throw new Error(await getEdgeErrorMessage(error, "Falha ao falar com o servidor."));
+    return data as T;
+  };
 
-    if (metaStatus === 'success') {
-      toast({
-        title: t('connections.meta_connected', 'Meta conectado!'),
-        description: metaName
-          ? t('connections.meta_connected_desc', { name: metaName, defaultValue: `Perfil ${metaName} vinculado com sucesso.` })
-          : t('connections.meta_connected_generic', 'Sua conta Meta foi conectada com sucesso.')
-      });
-      // Clear URL params
-      const newParams = new URLSearchParams(searchParams);
-      newParams.delete('meta');
-      newParams.delete('name');
-      setSearchParams(newParams, { replace: true });
-      // Reload profiles to show the new connection
-      if (workspaceId) {
-        loadProfiles(workspaceId);
-      }
-      refreshProfiles();
-    } else if (errorParam) {
-      toast({
-        title: t('common.error', 'Erro'),
-        description: decodeURIComponent(errorParam),
-        variant: "destructive"
-      });
-      const newParams = new URLSearchParams(searchParams);
-      newParams.delete('error');
-      setSearchParams(newParams, { replace: true });
-    }
-  }, [searchParams]);
-
-  const { workspaceId, workspaces } = useDashboard();
-
-  useEffect(() => {
-    if (workspaceId && workspaces.length > 0) {
-      const activeWorkspace = workspaces.find(w => w.id === workspaceId);
-      setWorkspace(activeWorkspace || null);
-      loadProfiles(workspaceId);
-    }
-  }, [workspaceId, workspaces]);
-
-  useEffect(() => {
-    if (searchParams.get('action') === 'connect' && workspace) {
-      const newParams = new URLSearchParams(searchParams);
-      newParams.delete('action');
-      setSearchParams(newParams, { replace: true });
-      handleConnectProfile();
-    }
-  }, [searchParams, workspace]);
-
-  const loadProfiles = async (currentWorkspaceId: string) => {
+  const loadProfiles = async () => {
+    if (!workspaceId) return;
     setIsLoading(true);
     try {
-      const supabaseAny = supabase as any;
-      const { data: connections } = await supabaseAny
-        .from('fb_connections')
-        .select('id, name, access_token, status, created_at, expires_at')
-        .eq('status', 'connected')
-        .eq('workspace_id', currentWorkspaceId);
-
-      setProfiles(connections || []);
-    } catch (error) {
-      console.error('Error loading profiles:', error);
+      setList(await invokeConnections<MetaProfilesList>({ action: "list" }));
+    } catch (err) {
+      toast({ title: "Erro ao carregar perfis do Facebook", description: (err as Error).message, variant: "destructive" });
     } finally {
       setIsLoading(false);
     }
   };
 
-  const handleConnectProfile = async () => {
-    const { data: { user } } = await supabase.auth.getUser();
-    if (!user) {
-      toast({ title: t('common.error', 'Error'), description: t('common.logged_in_required', "You need to be logged in"), variant: "destructive" });
-      return;
-    }
+  useEffect(() => {
+    setList(null);
+    loadProfiles();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [workspaceId]);
 
-    if (!workspace) {
-      toast({ title: t('common.error', 'Error'), description: "Nenhum workspace selecionado. Verifique seu painel.", variant: "destructive" });
-      return;
-    }
+  // Retorno do fb-oauth-callback: ?meta=success|error (+ contagens ou motivo).
+  useEffect(() => {
+    const meta = searchParams.get("meta");
+    if (!meta) return;
 
-    if (profiles.length >= workspace.max_fb_profiles) {
-      toast({
-        title: t('connections.limit_reached', "Limit reached"),
-        description: t('connections.limit_description', { count: workspace.max_fb_profiles, defaultValue: `Your plan allows up to ${workspace.max_fb_profiles} profiles. Upgrade!` }),
-        variant: "destructive"
-      });
-      return;
-    }
-
-    const FB_APP_ID = import.meta.env.VITE_FB_APP_ID || '860109229817662';
-    const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL || '';
-    const REDIRECT_URI = `${SUPABASE_URL}/functions/v1/fb-oauth-callback`;
-    // Include return URL, user_id, and workspace_id in state so callback can save correctly
-    const returnUrl = window.location.origin;
-    const STATE = JSON.stringify({ returnUrl, userId: user.id, workspaceId: workspaceId });
-    const SCOPES = [
-      'ads_management', 'ads_read', 'business_management',
-      'pages_read_engagement', 'pages_manage_engagement', 'pages_show_list',
-      'catalog_management', 'pages_read_user_content'
-    ].join(',');
-
-    const oauthUrl = `https://www.facebook.com/v21.0/dialog/oauth?client_id=${FB_APP_ID}&redirect_uri=${encodeURIComponent(REDIRECT_URI)}&state=${encodeURIComponent(STATE)}&scope=${encodeURIComponent(SCOPES)}`;
-    window.location.href = oauthUrl;
-  };
-
-  const handleDisconnectProfile = async (profileId: string) => {
-    try {
-      const supabaseAny = supabase as any;
-      await supabaseAny.from('fb_connections').delete().eq('id', profileId);
-      toast({ title: t('connections.profile_disconnected', "Profile disconnected") });
-      refreshProfiles();
-      if (workspaceId) {
-        loadProfiles(workspaceId);
+    if (meta === "success") {
+      const descoberta = searchParams.get("descoberta");
+      const contas = Number.parseInt(searchParams.get("contas") ?? "", 10);
+      const novas = Number.parseInt(searchParams.get("novas") ?? "", 10);
+      let description = "Perfil do Facebook conectado.";
+      if (descoberta === "falhou") {
+        description += " Não deu para ler as contas de anúncio agora: use \"Atualizar contas\".";
+      } else if (Number.isFinite(contas)) {
+        description += ` ${contas} conta(s) encontrada(s)${Number.isFinite(novas) ? `, ${novas} passaram a usar este perfil` : ""}.`;
+        if (descoberta === "parcial") description += " A lista veio incompleta; use \"Atualizar contas\" para completar.";
       }
-    } catch (error: any) {
-      toast({ title: t('common.error', 'Error'), description: error.message, variant: "destructive" });
+      toast({ title: "Meta conectado", description });
+      loadProfiles();
+      refreshProfiles();
+    } else {
+      const motivo = searchParams.get("motivo") ?? "interno";
+      toast({
+        title: "Não foi possível conectar o Facebook",
+        description: META_OAUTH_ERRORS[motivo] ?? META_OAUTH_ERRORS.interno,
+        variant: "destructive",
+      });
+    }
+
+    const next = new URLSearchParams(searchParams);
+    ["meta", "motivo", "contas", "novas", "descoberta"].forEach((k) => next.delete(k));
+    setSearchParams(next, { replace: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchParams]);
+
+  const handleConnectProfile = async () => {
+    if (!workspaceId) {
+      toast({ title: "Erro", description: "Nenhum workspace selecionado.", variant: "destructive" });
+      return;
+    }
+    setIsConnecting(true);
+    try {
+      const { data, error } = await supabase.functions.invoke("meta-oauth-start", { body: { workspace_id: workspaceId } });
+      if (error) throw new Error(await getEdgeErrorMessage(error, "Não foi possível iniciar a conexão com o Facebook."));
+      const url = typeof data?.url === "string" ? data.url : "";
+      // Só segue para o dialog oficial do Facebook.
+      if (!url.startsWith("https://www.facebook.com/")) throw new Error("Resposta inesperada do servidor.");
+      window.location.href = url;
+    } catch (err) {
+      toast({ title: "Erro ao conectar", description: (err as Error).message, variant: "destructive" });
+      setIsConnecting(false);
     }
   };
 
-  // The return of FBProfilesSection should be the IntegrationCard
+  const closeTokenDialog = () => {
+    setTokenDialogOpen(false);
+    setTokenValue("");
+  };
+
+  const handleConnectToken = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const token = tokenValue.trim();
+    if (!workspaceId) {
+      toast({ title: "Erro", description: "Nenhum workspace selecionado.", variant: "destructive" });
+      return;
+    }
+    if (!META_TOKEN_RE.test(token)) return;
+    setIsSavingToken(true);
+    try {
+      const r = await invokeConnections<ConnectTokenResult>({ action: "connect_token", token });
+      closeTokenDialog();
+      let description = `${r.profile_name} conectado${r.is_default ? " como perfil padrão" : ""}.`;
+      if (r.accounts) {
+        description += ` ${r.accounts.found} conta(s) encontrada(s), ${r.accounts.linked} passaram a usar este perfil.`;
+        if (r.accounts.truncated) description += " A lista veio incompleta; use \"Atualizar contas\" para completar.";
+      }
+      if (r.warning) description += ` ${r.warning}`;
+      toast({ title: "Meta conectado", description });
+      await loadProfiles();
+      refreshProfiles();
+    } catch (err) {
+      toast({ title: "Erro ao conectar o app", description: (err as Error).message, variant: "destructive" });
+    } finally {
+      // O token não fica no state depois do envio, com sucesso ou erro.
+      setTokenValue("");
+      setIsSavingToken(false);
+    }
+  };
+
+  // Caminho de conexão da tela: login pelo Facebook se estiver ligado; senão o
+  // token do app, que só dono/admin pode usar.
+  const startConnect = META_OAUTH_ENABLED
+    ? handleConnectProfile
+    : isAdmin
+      ? () => setTokenDialogOpen(true)
+      : undefined;
+
+  // ProfileSwitcher e ConnectionsHub mandam para /connections?action=connect.
+  useEffect(() => {
+    if (searchParams.get("action") !== "connect" || !workspaceId) return;
+    // Sem o login pelo Facebook, quem decide é o cargo: espera as permissões.
+    if (!META_OAUTH_ENABLED && isLoadingPermissions) return;
+    const next = new URLSearchParams(searchParams);
+    next.delete("action");
+    setSearchParams(next, { replace: true });
+    if (startConnect) {
+      startConnect();
+    } else {
+      toast({
+        title: "Sem permissão para conectar",
+        description: "Só o dono ou um administrador do workspace conecta o app da Meta.",
+        variant: "destructive",
+      });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchParams, workspaceId, isLoadingPermissions]);
+
+  const handleRefresh = async (profile?: MetaProfile) => {
+    setBusyId(profile?.id ?? "all");
+    try {
+      const { results } = await invokeConnections<{ results: RefreshResult[] }>({
+        action: "refresh",
+        ...(profile ? { connection_id: profile.id } : {}),
+      });
+      const falhas = results.filter((r): r is Extract<RefreshResult, { ok: false }> => !r.ok);
+      const encontradas = results.reduce((n, r) => n + (r.ok ? r.result.found : 0), 0);
+      if (falhas.length === 0) {
+        toast({ title: "Contas atualizadas", description: `${encontradas} conta(s) encontrada(s) em ${results.length} perfil(is).` });
+      } else {
+        toast({
+          title: "Atualização com falhas",
+          description: falhas.map((f) => `${f.name}: ${f.error}`).join(" "),
+          variant: "destructive",
+        });
+      }
+      await loadProfiles();
+    } catch (err) {
+      toast({ title: "Erro ao atualizar contas", description: (err as Error).message, variant: "destructive" });
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleSetDefault = async (profile: MetaProfile) => {
+    setBusyId(profile.id);
+    try {
+      await invokeConnections({ action: "set_default", connection_id: profile.id });
+      toast({ title: "Perfil padrão atualizado", description: `${profile.name} agora é o perfil padrão.` });
+      await loadProfiles();
+      refreshProfiles();
+    } catch (err) {
+      toast({ title: "Erro ao definir padrão", description: (err as Error).message, variant: "destructive" });
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleDisconnect = async (profile: MetaProfile) => {
+    setToDisconnect(null);
+    setBusyId(profile.id);
+    try {
+      const r = await invokeConnections<{ accounts_released: number }>({ action: "disconnect", connection_id: profile.id });
+      const outrosConectados = (list?.profiles ?? []).some((p) => p.id !== profile.id && p.status === "connected");
+      toast({
+        title: "Perfil desconectado",
+        description: r.accounts_released > 0
+          ? `${r.accounts_released} conta(s) ficaram sem perfil.${outrosConectados ? " Buscando nos outros perfis conectados..." : " Conecte outro perfil que tenha acesso a elas."}`
+          : `${profile.name} foi desconectado.`,
+      });
+      refreshProfiles();
+      // Tenta reassociar as contas soltas a outro perfil conectado que também as enxergue.
+      if (r.accounts_released > 0 && outrosConectados) {
+        await handleRefresh();
+      } else {
+        await loadProfiles();
+      }
+    } catch (err) {
+      toast({ title: "Erro ao desconectar", description: (err as Error).message, variant: "destructive" });
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const profiles = list?.profiles ?? [];
+  const connectedCount = list?.connected_count ?? 0;
+  const maxProfiles = list?.max_profiles ?? 0;
+  const canAddProfile = !!list && connectedCount < maxProfiles;
+  const tokenFormatOk = META_TOKEN_RE.test(tokenValue.trim());
+  // Sem perfil conectado e sem login pelo Facebook, o botão principal do card já
+  // é o do token; nos outros casos ele aparece na linha de ações.
+  const showTokenButton = isAdmin && (META_OAUTH_ENABLED || connectedCount > 0);
+  const showAddProfile = META_OAUTH_ENABLED && canAddProfile && profiles.length > 0;
+
+  const statusLabel = (p: MetaProfile) => {
+    if (p.status === "connected") {
+      return p.expires_at ? `Expira em ${new Date(p.expires_at).toLocaleDateString("pt-BR")}` : "Conectado";
+    }
+    return p.status === "expired" ? "Acesso expirado: reconecte" : "Desconectado: reconecte para usar";
+  };
+
   return (
     <IntegrationCard
       icon={metaIcon}
-      title={t('connections.fb_profiles.title', 'Meta Ads')}
-      description={t('connections.fb_profiles.description')}
-      status={profiles.length > 0 ? "connected" : "disconnected"}
-      onConnect={handleConnectProfile}
-      actionLabel={t('connections.fb_profiles.connect_button')}
+      title="Meta Ads"
+      description={META_OAUTH_ENABLED
+        ? "Conecte um ou mais perfis do Facebook. Cada conta de anúncio usa o perfil que tem acesso a ela, de qualquer BM."
+        : "Conecte o app da Meta com o token do usuário do sistema. Cada conta de anúncio usa o perfil que tem acesso a ela, de qualquer BM."}
+      status={connectedCount > 0 ? "connected" : "disconnected"}
+      onConnect={startConnect}
+      isLoading={isConnecting}
+      actionLabel={META_OAUTH_ENABLED
+        ? "Conectar perfil do Facebook"
+        : isAdmin ? "Conectar app (token)" : "Conexão feita pelo dono ou admin"}
       className="h-full"
-      footer={
-        workspace && (
-          <span>
-            {t('connections.fb_profiles.profile_count', { count: profiles.length, total: workspace.max_fb_profiles, defaultValue: `Profiles (${profiles.length}/${workspace.max_fb_profiles})` })}
-          </span>
-        )
-      }
+      footer={list && <span>Perfis conectados: {connectedCount}/{maxProfiles}</span>}
     >
       <div className="space-y-4">
-        {isLoading ? (
+        {isLoading && !list ? (
           <div className="flex justify-center py-4">
             <Loader2 className="w-6 h-6 animate-spin text-muted-foreground" />
           </div>
         ) : profiles.length > 0 ? (
           <div className="space-y-3">
-            {profiles.map((profile) => (
-              <div
-                key={profile.id}
-                className={`p-3 border rounded-xl flex items-center justify-between transition-all gap-2 ${profile.status === 'connected'
-                  ? 'border-emerald-500/30 bg-emerald-500/5'
-                  : 'hover:border-muted-foreground/30'
-                  }`}
-              >
-                <div className="flex items-center gap-3 min-w-0 flex-1">
-                  <Avatar className="h-10 w-10 shrink-0 border border-border/50 rounded-xl">
-                    <AvatarFallback className="bg-blue-600 text-white font-bold rounded-xl">
-                      {profile.name?.charAt(0) || 'M'}
-                    </AvatarFallback>
-                  </Avatar>
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2 mb-0.5">
-                      <p className="font-semibold text-sm truncate">
-                        {profile.name || 'Meta Profile'}
-                      </p>
-                      {profile.status === 'connected' && (
-                        <CheckCircle2 className="w-4 h-4 text-emerald-500 flex-shrink-0" />
+            {profiles.map((profile) => {
+              const ativo = profile.status === "connected";
+              const ocupado = busyId === profile.id || busyId === "all";
+              return (
+                <div
+                  key={profile.id}
+                  className={cn(
+                    "p-3 border rounded-xl space-y-2 transition-colors",
+                    ativo ? "border-emerald-500/30 bg-emerald-500/5 hover:border-emerald-500/50" : "border-amber-500/30 bg-amber-500/5 hover:border-amber-500/50"
+                  )}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-3 min-w-0 flex-1">
+                      <Avatar className="h-10 w-10 shrink-0 border border-border/50 rounded-xl">
+                        <AvatarFallback className="bg-blue-600 text-white font-bold rounded-xl">
+                          {profile.name.charAt(0) || "M"}
+                        </AvatarFallback>
+                      </Avatar>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2 mb-0.5">
+                          <p className="font-semibold text-sm truncate">{profile.name}</p>
+                          {ativo ? (
+                            <CheckCircle2 className="w-4 h-4 text-emerald-500 flex-shrink-0" />
+                          ) : (
+                            <AlertTriangle className="w-4 h-4 text-amber-500 flex-shrink-0" />
+                          )}
+                          {profile.is_default && (
+                            <Badge variant="secondary" className="h-5 px-1.5 text-[10px] gap-1">
+                              <Crown className="w-3 h-3" /> Padrão
+                            </Badge>
+                          )}
+                        </div>
+                        <p className="text-[10px] text-muted-foreground">
+                          {statusLabel(profile)} · {profile.accounts} conta(s)
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1">
+                      {ativo ? (
+                        <>
+                          {/* Trocar o padrão e desconectar: só dono/admin (a edge também barra). */}
+                          {isAdmin && !profile.is_default && (
+                            <Button
+                              variant="ghost"
+                              size="icon"
+                              title="Definir como padrão"
+                              aria-label={`Definir ${profile.name} como padrão`}
+                              className="h-8 w-8 rounded-xl text-muted-foreground hover:text-amber-600 hover:bg-amber-500/10 active:scale-95"
+                              disabled={ocupado}
+                              onClick={() => handleSetDefault(profile)}
+                            >
+                              <Crown className="w-4 h-4" />
+                            </Button>
+                          )}
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            title="Atualizar contas deste perfil"
+                            aria-label={`Atualizar contas de ${profile.name}`}
+                            className="h-8 w-8 rounded-xl text-muted-foreground hover:text-foreground hover:bg-muted active:scale-95"
+                            disabled={ocupado}
+                            onClick={() => handleRefresh(profile)}
+                          >
+                            <RefreshCw className={cn("w-4 h-4", ocupado && "animate-spin")} />
+                          </Button>
+                          {isAdmin && (
+                            <Button
+                              variant="ghost"
+                              size="icon"
+                              title="Desconectar perfil"
+                              aria-label={`Desconectar ${profile.name}`}
+                              className="h-8 w-8 rounded-xl text-muted-foreground hover:text-red-600 hover:bg-red-500/10 active:scale-95"
+                              disabled={ocupado}
+                              onClick={() => setToDisconnect(profile)}
+                            >
+                              <Unlink className="w-4 h-4" />
+                            </Button>
+                          )}
+                        </>
+                      ) : startConnect && (
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          className="h-8 rounded-xl text-xs hover:bg-muted active:scale-95"
+                          disabled={isConnecting}
+                          onClick={startConnect}
+                        >
+                          Reconectar
+                        </Button>
                       )}
                     </div>
-                    <p className="text-[10px] text-muted-foreground">
-                      {profile.expires_at
-                        ? `Expira: ${new Date(profile.expires_at).toLocaleDateString('pt-BR')}`
-                        : `Conectado: ${new Date(profile.created_at).toLocaleDateString('pt-BR')}`
-                      }
-                    </p>
                   </div>
-                </div>
 
-                <div className="flex items-center gap-1">
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    className="h-8 w-8 rounded-xl text-muted-foreground hover:text-red-600"
-                    onClick={() => handleDisconnectProfile(profile.id)}
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </Button>
+                  {ativo && profile.businesses.length > 0 && (
+                    <div className="flex flex-wrap gap-1 pl-[52px]">
+                      {profile.businesses.map((bm) => (
+                        <Badge key={bm.id ?? "sem-bm"} variant="outline" className="text-[10px] font-normal">
+                          {bm.name || "Sem BM"} · {bm.accounts}
+                        </Badge>
+                      ))}
+                    </div>
+                  )}
                 </div>
+              );
+            })}
+
+            {(list?.accounts_without_profile ?? 0) > 0 && (
+              <div className="flex items-start gap-2 p-3 rounded-xl border border-amber-500/30 bg-amber-500/5 text-xs text-amber-700 dark:text-amber-400">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>
+                  {list!.accounts_without_profile} conta(s) de anúncio estão sem perfil conectado. Reconecte o perfil que tem acesso a elas ou use "Atualizar contas".
+                </span>
               </div>
-            ))}
-
-            {profiles.length < (workspace?.max_fb_profiles || 0) && (
-              <Button variant="outline" className="w-full border-dashed rounded-xl" onClick={handleConnectProfile}>
-                <Plus className="w-4 h-4 mr-2" />
-                {t('connections.fb_profiles.add_another')}
-              </Button>
             )}
           </div>
         ) : (
           <div className="text-center py-6 text-muted-foreground text-sm">
-            {t('connections.fb_profiles.empty.prompt')}
+            {META_OAUTH_ENABLED
+              ? "Nenhum perfil do Facebook conectado. Conecte o perfil que é admin das BMs das lojas."
+              : "Nenhum app da Meta conectado. Conecte com o token do usuário do sistema do Business Manager que enxerga as contas das lojas."}
+          </div>
+        )}
+
+        {!!list && (connectedCount > 0 || showAddProfile || showTokenButton) && (
+          <div className="flex flex-col sm:flex-row gap-2">
+            {connectedCount > 0 && (
+              <Button
+                variant="outline"
+                className="flex-1 rounded-xl hover:bg-muted active:scale-[0.98]"
+                disabled={busyId !== null}
+                onClick={() => handleRefresh()}
+              >
+                <RefreshCw className={cn("w-4 h-4 mr-2", busyId === "all" && "animate-spin")} />
+                Atualizar contas
+              </Button>
+            )}
+            {showAddProfile && (
+              <Button
+                variant="outline"
+                className="flex-1 border-dashed rounded-xl hover:bg-muted active:scale-[0.98]"
+                disabled={isConnecting}
+                onClick={handleConnectProfile}
+              >
+                <Plus className="w-4 h-4 mr-2" />
+                Adicionar outro perfil
+              </Button>
+            )}
+            {showTokenButton && (
+              <Button
+                variant="outline"
+                className="flex-1 border-dashed rounded-xl hover:bg-muted active:scale-[0.98]"
+                disabled={isSavingToken}
+                onClick={() => setTokenDialogOpen(true)}
+              >
+                {isSavingToken ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <KeyRound className="w-4 h-4 mr-2" />}
+                Conectar app (token)
+              </Button>
+            )}
           </div>
         )}
       </div>
+
+      <Dialog open={tokenDialogOpen} onOpenChange={(open) => { if (!open && !isSavingToken) closeTokenDialog(); }}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Conectar app (token)</DialogTitle>
+            <DialogDescription>
+              Token do usuário do sistema do seu Business Manager, gerado com validade "Nunca". Fica guardado só no servidor.
+            </DialogDescription>
+          </DialogHeader>
+          <form onSubmit={handleConnectToken} className="space-y-4">
+            <div className="space-y-2">
+              <Label htmlFor="meta-app-token">Token</Label>
+              <Input
+                id="meta-app-token"
+                // Não é type="password": o navegador ofereceria salvar o token como senha
+                // do site. Texto mascarado por CSS e marcado para os gerenciadores ignorarem.
+                type="text"
+                className="[-webkit-text-security:disc]"
+                autoComplete="off"
+                data-1p-ignore
+                data-lpignore="true"
+                data-form-type="other"
+                spellCheck={false}
+                autoFocus
+                value={tokenValue}
+                onChange={(e) => setTokenValue(e.target.value)}
+                disabled={isSavingToken}
+                aria-invalid={tokenValue.trim() !== "" && !tokenFormatOk}
+                aria-describedby={tokenValue.trim() !== "" && !tokenFormatOk ? "meta-app-token-erro" : undefined}
+              />
+              {tokenValue.trim() !== "" && !tokenFormatOk && (
+                <p id="meta-app-token-erro" className="text-xs text-destructive">
+                  O token tem de 40 a 600 caracteres, só letras, números, "_", "-" e "|".
+                </p>
+              )}
+            </div>
+            <DialogFooter className="gap-2 sm:gap-0">
+              <Button
+                type="button"
+                variant="outline"
+                className="rounded-xl hover:bg-muted active:scale-[0.98]"
+                disabled={isSavingToken}
+                onClick={closeTokenDialog}
+              >
+                Cancelar
+              </Button>
+              <Button
+                type="submit"
+                className="rounded-xl hover:opacity-90 active:scale-[0.98]"
+                disabled={isSavingToken || !tokenFormatOk}
+              >
+                {isSavingToken && <Loader2 className="w-4 h-4 mr-2 animate-spin" />}
+                {isSavingToken ? "Conectando..." : "Conectar"}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      <AlertDialog open={!!toDisconnect} onOpenChange={(open) => !open && setToDisconnect(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Desconectar {toDisconnect?.name}?</AlertDialogTitle>
+            <AlertDialogDescription>
+              O acesso deste perfil é apagado do sistema. As {toDisconnect?.accounts ?? 0} conta(s) que usam este perfil ficam sem perfil até outro perfil conectado que tenha acesso a elas ser atualizado. As lojas continuam com as mesmas contas marcadas.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancelar</AlertDialogCancel>
+            <AlertDialogAction
+              className="bg-red-600 hover:bg-red-700 active:bg-red-800 text-white"
+              onClick={() => toDisconnect && handleDisconnect(toDisconnect)}
+            >
+              Desconectar
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </IntegrationCard>
   );
 };
 
-
-
 const Connections = ({ embedded = false }: { embedded?: boolean }) => {
   const { t, i18n } = useTranslation();
-  const [isMetaConnected, setIsMetaConnected] = useState(false);
-  const [isMetaLoading, setIsMetaLoading] = useState(false);
   const [userEmail, setUserEmail] = useState<string | null>(null);
   const { toast } = useToast();
   const { selectedAccountId } = useDashboard();
@@ -251,15 +617,6 @@ const Connections = ({ embedded = false }: { embedded?: boolean }) => {
   const [shopifyConfig, setShopifyConfig] = useState<any>(null);
   const [shopifyDomain, setShopifyDomain] = useState('');
   const [isShopifyLoading, setIsShopifyLoading] = useState(false);
-
-  // WIZARD STATES
-  const [wizardStep, setWizardStep] = useState<'IDLE' | 'BUSINESS_SELECT' | 'ACCOUNT_SELECT'>('IDLE');
-  const [businesses, setBusinesses] = useState<any[]>([]);
-  const [selectedBusiness, setSelectedBusiness] = useState<any>(null);
-  const [adAccounts, setAdAccounts] = useState<any[]>([]);
-  const [selectedAccountIds, setSelectedAccountIds] = useState<string[]>([]);
-  const [tempToken, setTempToken] = useState<string | null>(null);
-  const [currentConnectionId, setCurrentConnectionId] = useState<string | null>(null); // Added state
 
   // WHATSAPP STATES
   const [whatsappStatus, setWhatsappStatus] = useState<'disconnected' | 'connecting' | 'connected'>('disconnected');
@@ -643,8 +1000,6 @@ const Connections = ({ embedded = false }: { embedded?: boolean }) => {
       const urlParams = new URLSearchParams(window.location.search);
       const successMessage = urlParams.get('success');
       const errorMessage = urlParams.get('error');
-      const shouldOpenWizard = urlParams.get('wizard') === 'true';
-      const connectionId = urlParams.get('connection_id');
 
       // GOOGLE CALLBACK HANDLING
       const googleStatus = urlParams.get('google');
@@ -678,7 +1033,6 @@ const Connections = ({ embedded = false }: { embedded?: boolean }) => {
       // Check existing session
       const { data: { session } } = await supabase.auth.getSession();
       if (session?.user) {
-        setIsMetaConnected(true);
         setUserEmail(session.user.email || null);
         console.log('✅ [SESSION] Usuário logado:', session.user.email);
 
@@ -694,37 +1048,8 @@ const Connections = ({ embedded = false }: { embedded?: boolean }) => {
           setShopifyConfig(shopifyData);
         }
 
-        // If wizard flag is set and we have a connection ID, fetch token and start wizard
-        if (shouldOpenWizard && connectionId) {
-          console.log('🔄 [WIZARD] Starting wizard for connection:', connectionId);
-          setCurrentConnectionId(connectionId);
+        if (successMessage) {
           window.history.replaceState(null, '', window.location.pathname);
-
-          try {
-            setIsMetaLoading(true);
-            const { data, error } = await supabase.functions.invoke('get-fb-token', {
-              body: { connectionId }
-            });
-            if (error) throw error;
-            if (data?.accessToken) {
-              console.log('✅ [WIZARD] Token retrieved, starting business fetch...');
-              await fetchBusinesses(data.accessToken);
-            } else {
-              throw new Error(t('connections.error.token_not_returned', 'Token not returned'));
-            }
-          } catch (err: any) {
-            console.error('❌ [WIZARD] Error starting wizard:', err);
-            toast({
-              title: t('connections.error.wizard_start', "Error starting wizard"),
-              description: err.message || t('connections.error.get_token', 'Could not get token'),
-              variant: "destructive"
-            });
-            setIsMetaLoading(false);
-          }
-        } else {
-          if (successMessage) {
-            window.history.replaceState(null, '', window.location.pathname);
-          }
         }
       }
     };
@@ -791,284 +1116,6 @@ const Connections = ({ embedded = false }: { embedded?: boolean }) => {
       setIsShopifyLoading(false);
     }
   };
-
-  // 2. FETCH BUSINESSES
-  const fetchBusinesses = async (accessToken: string) => {
-    setTempToken(accessToken);
-    setWizardStep('BUSINESS_SELECT');
-    setIsMetaLoading(false);
-
-    try {
-      console.log('🔄 [WIZARD] Fetching Businesses...');
-      const { data, error } = await (supabase as any).functions.invoke('get-meta-hierarchy', {
-        body: { action: 'GET_BUSINESSES', accessToken }
-      });
-
-      if (error) throw error;
-      setBusinesses(data.businesses || []);
-    } catch (error: any) {
-      console.error('❌ [WIZARD] Error fetching businesses:', error);
-      toast({ title: t('connections.error.fetch_bms', "Error fetching BMs"), description: error.message, variant: "destructive" });
-      setWizardStep('IDLE');
-    }
-  };
-
-  // 3. FETCH ACCOUNTS
-  const handleBusinessSelect = async (business: any) => {
-    setSelectedBusiness(business);
-    setWizardStep('ACCOUNT_SELECT');
-    setAdAccounts([]);
-
-    try {
-      console.log('🔄 [WIZARD] Fetching Ad Accounts for BM:', business.id);
-      const { data, error } = await (supabase as any).functions.invoke('get-meta-hierarchy', {
-        body: { action: 'GET_AD_ACCOUNTS', accessToken: tempToken, businessId: business.id }
-      });
-
-      if (error) throw error;
-      setAdAccounts(data.accounts || []);
-    } catch (error: any) {
-      console.error('❌ [WIZARD] Error fetching accounts:', error);
-      toast({ title: t('connections.error.fetch_accounts', "Error fetching Accounts"), description: error.message, variant: "destructive" });
-      setWizardStep('BUSINESS_SELECT');
-    }
-  };
-
-  // 4. SAVE SELECTION
-  const handleSaveSelection = async () => {
-    if (selectedAccountIds.length === 0 || !tempToken) return;
-
-    setIsMetaLoading(true);
-    try {
-      const { data: { user } } = await supabase.auth.getUser();
-      if (!user) throw new Error(t('common.unauthenticated', "User not authenticated"));
-
-      // A. Save Token (Manual Upsert to avoid constraint error)
-      const { data: existingToken } = await (supabase as any)
-        .from('meta_tokens')
-        .select('id')
-        .eq('user_id', user.id)
-        .maybeSingle();
-
-      const tokenData = {
-        user_id: user.id,
-        access_token: tempToken,
-        account_name: `Facebook Logic - ${new Date().toLocaleDateString()}`,
-        status: 'connected' as 'connected',
-        updated_at: new Date().toISOString()
-      };
-
-      if (existingToken) {
-        const { error: updateError } = await (supabase as any)
-          .from('meta_tokens')
-          .update(tokenData)
-          .eq('id', existingToken.id);
-        if (updateError) throw updateError;
-      } else {
-        const { error: insertError } = await (supabase as any)
-          .from('meta_tokens')
-          .insert(tokenData);
-        if (insertError) throw insertError;
-      }
-
-      // B. Save Ad Accounts
-      // SOFT RESET: Mark ALL existing accounts as INACTIVE first.
-      // We cannot delete them due to Foreign Key constraints (Campaigns, etc.), so we hide them.
-      await supabase.from('ad_accounts')
-        .update({ status: 'INACTIVE' })
-        .eq('user_id', user.id);
-
-      // PREPARE ACTIVE ACCOUNTS (Upsert will set them back to ACTIVE)
-      const accountsToSave = adAccounts
-        .filter(acc => selectedAccountIds.includes(acc.id))
-        .map(acc => ({
-          id: acc.id,                 // Supabase ID = Meta Account ID
-          name: acc.name,
-          user_id: user.id,
-          access_token: tempToken!,
-          currency: acc.currency,
-          status: 'ACTIVE',          // Only selected ones become ACTIVE
-          business_id: selectedBusiness?.id || null  // Store the selected BM ID
-        }));
-
-      // @ts-ignore
-      const { error: accError } = await supabase.from('ad_accounts').upsert(accountsToSave);
-      if (accError) throw accError;
-
-      // C. Clear cached dashboard selections to force fresh selection
-      localStorage.removeItem('dashboard_selectedClientId');
-      localStorage.removeItem('dashboard_selectedAccountId');
-      localStorage.removeItem('dashboard_viewMode');
-
-      // D. Auto-select first new account
-      if (accountsToSave.length > 0) {
-        const firstAccountId = accountsToSave[0].id;
-        localStorage.setItem('dashboard_selectedAccountId', firstAccountId);
-        localStorage.setItem('dashboard_viewMode', 'account');
-        console.log('✅ [WIZARD] Auto-selecionou conta:', firstAccountId);
-      }
-
-      // E. Trigger async campaign sync for the new accounts (background)
-      console.log('🔄 [WIZARD] Iniciando sync de campanhas para novas contas...');
-      accountsToSave.forEach(async (acc) => {
-        try {
-          await supabase.functions.invoke('sync-meta-campaigns', {
-            body: { accountId: acc.id, accessToken: tempToken }
-          });
-          console.log(`✅ [WIZARD] Sync iniciado para conta ${acc.name}`);
-        } catch (syncErr) {
-          console.warn(`⚠️ [WIZARD] Erro ao sincronizar conta ${acc.name}:`, syncErr);
-        }
-      });
-
-      // F. Finalize
-      setIsMetaConnected(true);
-      setWizardStep('IDLE');
-      localStorage.setItem('fb_access_token', tempToken);
-
-      toast({
-        title: t('connections.wizard.success_title', "✅ Configuration Completed!"),
-        description: t('connections.wizard.success_desc', { count: accountsToSave.length, bm: selectedBusiness.name, defaultValue: `${accountsToSave.length} accounts linked to BM ${selectedBusiness.name}. Syncing campaigns...` }),
-      });
-
-      // G. Force page reload to refresh DashboardContext with new accounts
-      setTimeout(() => {
-        window.location.reload();
-      }, 1500);
-
-    } catch (error: any) {
-      console.error('❌ [WIZARD] Save error:', error);
-      toast({ title: t('common.save_error', "Error saving"), description: error.message, variant: "destructive" });
-    } finally {
-      setIsMetaLoading(false);
-    }
-  };
-
-  const handleMetaDisconnect = async () => {
-    console.log('🔓 [DISCONNECT] Desconectando...');
-    setIsMetaLoading(true);
-
-    try {
-      const { data: { user } } = await supabase.auth.getUser();
-
-      if (user) {
-        console.log('[DISCONNECT] Cleaning up user data...');
-        await (supabase as any).from('meta_tokens').update({ status: 'disconnected' }).eq('user_id', user.id);
-        // FORCE DELETE AD ACCOUNTS
-        await supabase.from('ad_accounts').delete().eq('user_id', user.id);
-      }
-
-      const { error } = await supabase.auth.signOut();
-      if (error) throw error;
-
-      setIsMetaConnected(false);
-      setUserEmail(null);
-      localStorage.removeItem('fb_access_token');
-
-      // Clear cached dashboard selections
-      localStorage.removeItem('dashboard_selectedClientId');
-      localStorage.removeItem('dashboard_selectedAccountId');
-      localStorage.removeItem('dashboard_viewMode');
-
-      console.log('✅ [DISCONNECT] Desconectado e dados limpos.');
-
-      toast({
-        title: t('connections.disconnected_title', "✅ Disconnected"),
-        description: t('connections.disconnected_desc', "Accounts removed. Ready for a new test."),
-      });
-    } catch (error: any) {
-      console.error('❌ [DISCONNECT] Erro:', error);
-      toast({
-        title: t('connections.error.disconnect', "❌ Error disconnecting"),
-        description: error.message,
-        variant: "destructive",
-      });
-    } finally {
-      setIsMetaLoading(false);
-    }
-  };
-
-  // RENDER WIZARD: BUSINESS SELECT
-  if (wizardStep === 'BUSINESS_SELECT') {
-    return (
-      <div className="w-full max-w-4xl mx-auto px-4 py-8">
-        <div className="mb-6">
-          <Button variant="ghost" onClick={() => setWizardStep('IDLE')}>&larr; {t('common.cancel', 'Cancel')}</Button>
-          <h1 className="text-3xl font-bold mt-2">{t('connections.wizard.select_bm', 'Select Business Manager (BM)')}</h1>
-          <p className="text-muted-foreground">{t('connections.wizard.select_bm_desc', 'Choose the organization that contains the ad accounts.')}</p>
-        </div>
-
-        {businesses.length === 0 && <p className="text-gray-500">{t('connections.wizard.no_bms', 'No BMs found.')}</p>}
-
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-          {businesses.map((biz) => (
-            <Card key={biz.id} className="cursor-pointer hover:border-blue-500 hover:shadow-md transition-all" onClick={() => handleBusinessSelect(biz)}>
-              <CardHeader className="flex flex-row items-center gap-4 space-y-0">
-                {biz.profile_picture_uri ? (
-                  <img src={biz.profile_picture_uri} alt={`Logo ${biz.name}`} className="w-12 h-12 rounded-full" />
-                ) : (
-                  <div className="w-12 h-12 rounded-full bg-gray-200 flex items-center justify-center font-bold text-lg">
-                    {biz.name.charAt(0)}
-                  </div>
-                )}
-                <div>
-                  <CardTitle className="text-base">{biz.name}</CardTitle>
-                  <CardDescription className="text-xs">ID: {biz.id}</CardDescription>
-                </div>
-              </CardHeader>
-            </Card>
-          ))}
-        </div>
-      </div>
-    );
-  }
-
-  // RENDER WIZARD: ACCOUNT SELECT
-  if (wizardStep === 'ACCOUNT_SELECT' && selectedBusiness) {
-    return (
-      <div className="w-full max-w-4xl mx-auto px-4 py-8">
-        <div className="mb-6">
-          <Button variant="ghost" onClick={() => setWizardStep('BUSINESS_SELECT')}>&larr; {t('connections.wizard.back_to_bms', 'Back to BMs')}</Button>
-          <h1 className="text-3xl font-bold mt-2">{t('connections.wizard.accounts_in', { name: selectedBusiness.name, defaultValue: `Accounts in ${selectedBusiness.name}` })}</h1>
-          <p className="text-muted-foreground">{t('connections.wizard.select_accounts_desc', 'Select which accounts you want to manage.')}</p>
-        </div>
-
-        <div className="grid grid-cols-1 gap-3 max-h-[600px] overflow-y-auto mb-6">
-          {adAccounts.map((acc) => {
-            const isSelected = selectedAccountIds.includes(acc.id);
-            return (
-              <div key={acc.id}
-                className={`p-4 border rounded-lg flex items-center justify-between cursor-pointer ${isSelected ? 'border-green-500 bg-green-50 dark:bg-green-900/10' : 'hover:bg-gray-50 dark:hover:bg-gray-800'}`}
-                onClick={() => {
-                  if (isSelected) setSelectedAccountIds(prev => prev.filter(id => id !== acc.id));
-                  else setSelectedAccountIds(prev => [...prev, acc.id]);
-                }}
-              >
-                <div>
-                  <p className="font-semibold flex items-center gap-2">
-                    {acc.name}
-                    <span className="text-xs px-2 py-0.5 bg-gray-200 dark:bg-gray-700 rounded-full">{acc.relation_type}</span>
-                  </p>
-                  <p className="text-xs text-muted-foreground">ID: {acc.account_id} • {acc.currency}</p>
-                </div>
-                <div className={`w-6 h-6 rounded-full border flex items-center justify-center ${isSelected ? 'bg-green-500 border-green-500' : 'border-gray-300'}`}>
-                  {isSelected && <span className="text-white text-xs">✓</span>}
-                </div>
-              </div>
-            );
-          })}
-        </div>
-
-        {adAccounts.length === 0 && <p className="text-gray-500 mb-4">{t('connections.wizard.no_accounts', 'No accounts found in this BM.')}</p>}
-
-        <Button size="lg" className="w-full" onClick={handleSaveSelection} disabled={selectedAccountIds.length === 0 || isMetaLoading}>
-          {isMetaLoading ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
-          {t('connections.wizard.connect_accounts_button', { count: selectedAccountIds.length, defaultValue: `Connect ${selectedAccountIds.length} Accounts` })}
-        </Button>
-      </div>
-    );
-  }
-
 
   // DEFAULT RENDER (DASHBOARD)
   return (

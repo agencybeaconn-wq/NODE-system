@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback } from 'react';
 import { supabase } from '@/integrations/supabase/client';
+import { getEdgeErrorMessage } from '@/lib/edgeError';
 
 interface LeadgenForm {
     id: string;
@@ -56,7 +57,7 @@ export function useLeadgenForms(options: UseLeadgenFormsOptions = {}): UseLeadge
             });
 
             if (fnError) {
-                throw new Error(fnError.message);
+                throw new Error(await getEdgeErrorMessage(fnError, fnError.message));
             }
 
             if (!data.success) {

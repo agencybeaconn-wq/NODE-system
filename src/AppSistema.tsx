@@ -41,9 +41,7 @@ const PrioridadesPage = lazy(() => import("./pages/PrioridadesPage"));
 const Solicitacoes = lazy(() => import("./pages/Solicitacoes"));
 const Assets = lazy(() => import("./pages/Assets"));
 const Products = lazy(() => import("./pages/Products"));
-const AccountGroups = lazy(() => import("./pages/AccountGroups"));
 const TeamConnections = lazy(() => import("./pages/TeamConnections"));
-const OnboardingWizard = lazy(() => import("./pages/OnboardingWizard"));
 const WhatsApp = lazy(() => import("./pages/WhatsApp"));
 const TrackingDashboard = lazy(() => import("./pages/TrackingDashboard"));
 const PortalVisaoGeral = lazy(() => import("./pages/portal/PortalVisaoGeral"));
@@ -70,7 +68,6 @@ const AcademyResetPassword = lazy(() => import("./pages/academy/AcademyResetPass
 const AcademyInviteRedeem = lazy(() => import("./pages/academy/AcademyInviteRedeem"));
 const AcademyPrivateLesson = lazy(() => import("./pages/academy/AcademyPrivateLesson"));
 const ClientPortal = lazy(() => import("./pages/ClientPortal"));
-const MetaCallback = lazy(() => import("./pages/MetaCallback"));
 const Home = lazy(() => import("./pages/Home"));
 const FinancialDashboard = lazy(() => import("./pages/financial/Dashboard"));
 const FinancialCosts = lazy(() => import("./pages/financial/Costs"));
@@ -172,18 +169,9 @@ export default function AppSistema() {
 
                               {/* PUBLIC ROUTE - Legacy Share Portal */}
                               <Route path="/shared/portal/:shareToken" element={<ClientPortal />} />
-                              <Route path="/auth/meta/callback" element={<ProtectedRoute><MetaCallback /></ProtectedRoute>} />
                               <Route path="/auth/accept-invite" element={<AcceptInvite />} />
 
                               <Route path="/login" element={<Login />} />
-                              <Route
-                                path="/onboarding"
-                                element={
-                                  <ProtectedRoute>
-                                    <OnboardingWizard />
-                                  </ProtectedRoute>
-                                }
-                              />
                               {/* Home pública — landing NODE (botão Entrar leva ao /login) */}
                               {/* PROTÓTIPO v2 — "Rede viva + HUD". Rota paralela para avaliação;
                                   não substitui a home até aprovação. */}
@@ -572,16 +560,6 @@ export default function AppSistema() {
                                   <ProtectedRoute>
                                     <DashboardLayout>
                                       <Assets />
-                                    </DashboardLayout>
-                                  </ProtectedRoute>
-                                }
-                              />
-                              <Route
-                                path="/account-groups"
-                                element={
-                                  <ProtectedRoute>
-                                    <DashboardLayout>
-                                      <AccountGroups />
                                     </DashboardLayout>
                                   </ProtectedRoute>
                                 }

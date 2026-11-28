@@ -3,8 +3,9 @@ import { instrument } from "../_shared/logger.ts";
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 // @ts-ignore: Deno types
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.7.1";
+// Token da Meta e autenticação: só via _shared/meta.ts
+import { createAdminClient, errorResponse, getAccountToken, graphFetch, HttpError, normalizeActId, requireAgency } from "../_shared/meta.ts";
 // Utility imports (modularized code)
-import { getAccessToken } from "./utils/token-recovery.ts";
 import { getOpenAIMessage, getFirstToolCall, callOpenAIWithRetry } from "./utils/openai-helpers.ts";
 import { processConversationHistory } from "./utils/history-sanitizer.ts";
 // Consolidated system prompt (English-first)
@@ -155,8 +156,28 @@ serve(instrument("lads-brain", async (req)=>{
         }
       });
     }
-    // Store accountId globally for this request (sempre do req.json, nunca da IA)
-    const globalAccountId = accountId;
+    // Só a equipe da agência usa a IA. A conta vem do req.json (nunca da IA) e
+    // o token é do perfil dono dela no workspace de quem chamou.
+    const metaAdmin = createAdminClient();
+    let agencyCtx;
+    let globalAccountId;
+    try {
+      agencyCtx = await requireAgency(req, metaAdmin, {
+        workspaceId: body.workspace_id ?? null
+      });
+      globalAccountId = normalizeActId(accountId);
+      // A conta tem que estar registrada no workspace de quem chamou.
+      const { data: accRow, error: accErr } = await metaAdmin.from('ad_accounts').select('account_id').eq('workspace_id', agencyCtx.workspaceId).eq('account_id', globalAccountId).maybeSingle();
+      if (accErr) throw new HttpError(500, 'Não foi possível ler a conta de anúncio.');
+      if (!accRow) throw new HttpError(404, `A conta ${globalAccountId} não está registrada neste workspace.`);
+    } catch (authError) {
+      return errorResponse(authError, 'lads-brain');
+    }
+    let cachedMetaToken: string | null = null;
+    const getMetaToken = async ()=>{
+      if (!cachedMetaToken) cachedMetaToken = (await getAccountToken(metaAdmin, agencyCtx.workspaceId, globalAccountId)).token;
+      return cachedMetaToken;
+    };
     console.log("✅ [LADS-BRAIN] Account ID armazenado globalmente:", globalAccountId);
     // Get OpenAI API Key from environment variables
     // @ts-ignore: Deno global
@@ -1404,7 +1425,7 @@ Mas NUNCA mostre mensagens técnicas como "[Chama X]" - apenas faça as pergunta
               },
               accountId: {
                 type: "string",
-                description: "ID da conta de anúncios (obrigatório para buscar token se não fornecido accessToken)"
+                description: "ID da conta de anúncios (ignorado: o sistema usa a conta selecionada)"
               }
             },
             required: [
@@ -1995,29 +2016,14 @@ Mas NUNCA mostre mensagens técnicas como "[Chama X]" - apenas faça as pergunta
             throw new Error('accountId não disponível');
           }
           console.log(`🔍 [LADS-BRAIN] Buscando pixels para conta: ${finalAccountId}`);
-          // Create Supabase client to get access token
-          // @ts-ignore
-          const { createClient } = await import("https://esm.sh/@supabase/supabase-js@2.7.1");
-          const supabase = createClient(supabaseUrl, supabaseServiceKey, {
-            db: {
-              schema: 'ads'
-            }
-          });
-          // Get auth token from request
-          const authHeader = req.headers.get('Authorization');
-          // Use getAccessToken helper with fallback strategy
-          const accessToken = await getAccessToken(supabase, finalAccountId, authHeader);
-          if (!accessToken) {
-            console.error(`❌ [LADS-BRAIN] Token não encontrado para conta: ${finalAccountId}`);
-            throw new Error('Token de acesso não encontrado. Verifique se a conta está conectada corretamente.');
-          }
+          const accessToken = await getMetaToken();
           console.log(`✅ [LADS-BRAIN] Token obtido com sucesso`);
           // Format account ID for Meta API (remove act_ prefix if present, then add it)
           const cleanAccountId = finalAccountId.replace(/^act_/i, '');
           const apiAccountId = `act_${cleanAccountId}`;
           console.log(`📡 [LADS-BRAIN] Chamando Meta API: ${apiAccountId}/adspixels`);
           // Fetch pixels from Meta API
-          const pixelsResponse = await fetch(`https://graph.facebook.com/v24.0/${apiAccountId}/adspixels?fields=id,name&access_token=${accessToken}`);
+          const pixelsResponse = await graphFetch(accessToken, `https://graph.facebook.com/v24.0/${apiAccountId}/adspixels?fields=id,name`);
           if (!pixelsResponse.ok) {
             const errorText = await pixelsResponse.text();
             console.error(`❌ [LADS-BRAIN] Erro na resposta da Meta API:`, errorText);
@@ -2092,7 +2098,7 @@ Mas NUNCA mostre mensagens técnicas como "[Chama X]" - apenas faça as pergunta
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
-              'Authorization': authHeader || `Bearer ${supabaseServiceKey}`,
+              'Authorization': authHeader ?? '',
               'apikey': supabaseServiceKey
             },
             body: JSON.stringify({
@@ -2170,7 +2176,7 @@ Mas NUNCA mostre mensagens técnicas como "[Chama X]" - apenas faça as pergunta
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
-              'Authorization': authHeader || `Bearer ${supabaseServiceKey}`,
+              'Authorization': authHeader ?? '',
               'apikey': supabaseServiceKey
             },
             body: JSON.stringify({
@@ -2246,29 +2252,8 @@ Mas NUNCA mostre mensagens técnicas como "[Chama X]" - apenas faça as pergunta
           // 🔥 INJEÇÃO DE DEPENDÊNCIA: Sempre usar accountId do req.json(), ignorar argumentos da IA
           // Não confiar que a IA vai passar accountId nos argumentos
           const finalAccountId = globalAccountId; // SEMPRE do req.json(), nunca dos argumentos da IA
-          // 🆕 EXTRAIR USER_ID do token para passar no body
-          let extractedUserId = null;
-          if (userToken) {
-            try {
-              // @ts-ignore: Deno global
-              const { createClient } = await import("https://esm.sh/@supabase/supabase-js@2.7.1");
-              const tempSupabase = createClient(supabaseUrl, supabaseServiceKey, {
-                db: {
-                  schema: 'ads'
-                }
-              });
-              const { data: { user } } = await tempSupabase.auth.getUser(userToken);
-              if (user) {
-                extractedUserId = user.id;
-                console.log(`👤 [LADS-BRAIN] User ID extraído do token: ${extractedUserId}`);
-              }
-            } catch (e) {
-              console.warn(`⚠️ [LADS-BRAIN] Não foi possível extrair user_id do token:`, e);
-            }
-          }
           console.log(`🔍 [LADS-BRAIN] Chamando ${functionPath} com query: "${functionArgs.query}"`);
           console.log(`🔍 [LADS-BRAIN] AccountId para ${functionPath}: globalAccountId="${globalAccountId}", finalAccountId="${finalAccountId}"`);
-          console.log(`🔍 [LADS-BRAIN] UserId para ${functionPath}: "${extractedUserId}"`);
           // 🔥 VALIDAÇÃO CRÍTICA: Se não temos accountId, não podemos fazer a busca
           if (!finalAccountId) {
             console.error(`❌ [LADS-BRAIN] AccountId VAZIO para ${functionPath}! Não é possível buscar.`);
@@ -2290,16 +2275,12 @@ Mas NUNCA mostre mensagens técnicas como "[Chama X]" - apenas faça as pergunta
             searchResponse = await fetch(`${supabaseUrl}/functions/v1/${functionPath}`, {
               method: 'POST',
               headers: {
-                'Authorization': `Bearer ${supabaseServiceKey}`,
-                'Content-Type': 'application/json',
-                ...userToken ? {
-                  'x-client-info': userToken
-                } : {}
+                'Authorization': `Bearer ${userToken}`,
+                'Content-Type': 'application/json'
               },
               body: JSON.stringify({
                 query: functionArgs.query,
-                accountId: finalAccountId,
-                userId: extractedUserId // 🆕 Passar userId para fallback de busca de token
+                accountId: finalAccountId
               })
             });
             searchData = await searchResponse.json();
@@ -2799,44 +2780,22 @@ Mas NUNCA mostre mensagens técnicas como "[Chama X]" - apenas faça as pergunta
           if (!finalAccountId) {
             throw new Error('accountId não disponível');
           }
-          // 🆕 EXTRAIR USER_ID do token para passar no body
           const authHeader = req.headers.get('Authorization');
-          const userToken = authHeader ? authHeader.replace('Bearer ', '') : '';
-          let extractedUserId = null;
-          if (userToken) {
-            try {
-              // @ts-ignore: Deno global
-              const { createClient } = await import("https://esm.sh/@supabase/supabase-js@2.7.1");
-              const tempSupabase = createClient(supabaseUrl, supabaseServiceKey, {
-                db: {
-                  schema: 'ads'
-                }
-              });
-              const { data: { user } } = await tempSupabase.auth.getUser(userToken);
-              if (user) {
-                extractedUserId = user.id;
-                console.log(`👤 [LADS-BRAIN] User ID extraído para get-ad-identities: ${extractedUserId}`);
-              }
-            } catch (e) {
-              console.warn(`⚠️ [LADS-BRAIN] Não foi possível extrair user_id do token:`, e);
-            }
-          }
           console.log(`🔍 [LADS-BRAIN] Buscando identidades para conta: ${finalAccountId}`);
-          // Create Supabase client
-          // @ts-ignore
-          const { createClient } = await import("https://esm.sh/@supabase/supabase-js@2.7.1");
-          const supabase = createClient(supabaseUrl, supabaseServiceKey, {
-            db: {
-              schema: 'ads'
-            }
+          // get-ad-identities exige o JWT do usuário (agência)
+          const identitiesResponse = await fetch(`${supabaseUrl}/functions/v1/get-ad-identities`, {
+            method: 'POST',
+            headers: {
+              'Authorization': authHeader ?? '',
+              'Content-Type': 'application/json',
+              'apikey': supabaseServiceKey
+            },
+            body: JSON.stringify({
+              accountId: finalAccountId
+            })
           });
-          // Call get-ad-identities Edge Function with userId
-          const { data: identitiesData, error: identitiesError } = await supabase.functions.invoke('get-ad-identities', {
-            body: {
-              accountId: finalAccountId,
-              userId: extractedUserId // 🆕 Passar userId para fallback de busca de token
-            }
-          });
+          const identitiesData = await identitiesResponse.json().catch(()=>null);
+          const identitiesError = identitiesResponse.ok ? null : identitiesData?.error || `HTTP ${identitiesResponse.status}`;
           if (identitiesError || !identitiesData?.success) {
             throw new Error(identitiesData?.error || 'Erro ao buscar identidades');
           }
@@ -2907,31 +2866,16 @@ Mas NUNCA mostre mensagens técnicas como "[Chama X]" - apenas faça as pergunta
             throw new Error('accountId não disponível');
           }
           console.log(`🔍 [LADS-BRAIN] Buscando criativos para conta: ${finalAccountId}`);
-          // Create Supabase client
-          // @ts-ignore
-          const { createClient } = await import("https://esm.sh/@supabase/supabase-js@2.7.1");
-          const supabase = createClient(supabaseUrl, supabaseServiceKey, {
-            db: {
-              schema: 'ads'
-            }
-          });
-          // Get auth token from request
-          const authHeader = req.headers.get('Authorization');
-          // Use getAccessToken helper with fallback strategy
-          const accessToken = await getAccessToken(supabase, finalAccountId, authHeader);
-          if (!accessToken) {
-            console.error(`❌ [LADS-BRAIN] Token não encontrado para conta: ${finalAccountId}`);
-            throw new Error('Token de acesso não encontrado. Verifique se a conta está conectada corretamente.');
-          }
+          const accessToken = await getMetaToken();
           // Format account ID for Meta API (remove act_ prefix if present, then add it)
           const cleanAccountId = finalAccountId.replace(/^act_/i, '');
           const apiAccountId = `act_${cleanAccountId}`;
           console.log(`📡 [LADS-BRAIN] Chamando Meta API para criativos: ${apiAccountId}`);
           // Fetch ad images from Meta API
-          const imagesResponse = await fetch(`https://graph.facebook.com/v24.0/${apiAccountId}/adimages?fields=id,name,hash,url,width,height&access_token=${accessToken}&limit=50`);
+          const imagesResponse = await graphFetch(accessToken, `https://graph.facebook.com/v24.0/${apiAccountId}/adimages?fields=id,name,hash,url,width,height&limit=50`);
           const imagesData = await imagesResponse.json();
           // Fetch ad videos from Meta API
-          const videosResponse = await fetch(`https://graph.facebook.com/v24.0/${apiAccountId}/advideos?fields=id,name,hash,thumbnail_url,length&access_token=${accessToken}&limit=50`);
+          const videosResponse = await graphFetch(accessToken, `https://graph.facebook.com/v24.0/${apiAccountId}/advideos?fields=id,name,hash,thumbnail_url,length&limit=50`);
           const videosData = await videosResponse.json();
           const images = imagesData.data || [];
           const videos = videosData.data || [];
@@ -3096,7 +3040,7 @@ Mas NUNCA mostre mensagens técnicas como "[Chama X]" - apenas faça as pergunta
           const analysisResponse = await fetch(`${supabaseUrl}/functions/v1/${functionPath}`, {
             method: 'POST',
             headers: {
-              'Authorization': `Bearer ${userToken || supabaseServiceKey}`,
+              'Authorization': `Bearer ${userToken}`,
               'Content-Type': 'application/json',
               'apikey': supabaseServiceKey
             },
@@ -3281,7 +3225,7 @@ Mas NUNCA mostre mensagens técnicas como "[Chama X]" - apenas faça as pergunta
           const updateResponse = await fetch(`${supabaseUrl}/functions/v1/update-meta-asset`, {
             method: 'POST',
             headers: {
-              'Authorization': `Bearer ${userToken || supabaseServiceKey}`,
+              'Authorization': `Bearer ${userToken}`,
               'Content-Type': 'application/json',
               'apikey': supabaseServiceKey
             },
@@ -3405,21 +3349,6 @@ Mas NUNCA mostre mensagens técnicas como "[Chama X]" - apenas faça as pergunta
               }
             });
           }
-          // Get access token
-          const token = await getAccessToken(supabase, finalAccountId, authHeader);
-          if (!token) {
-            return new Response(JSON.stringify({
-              type: "text",
-              response: "⚠️ Não foi possível obter o token de acesso da conta.",
-              usage: data.usage
-            }), {
-              status: 200,
-              headers: {
-                ...corsHeaders,
-                'Content-Type': 'application/json'
-              }
-            });
-          }
           // Use default pixel if not provided
           const pixelId = functionArgs.pixelId || accountDefaults?.default_pixel_id;
           if (!pixelId) {
@@ -3438,7 +3367,6 @@ Mas NUNCA mostre mensagens técnicas como "[Chama X]" - apenas faça as pergunta
           const payload = {
             action: 'CREATE_WEBSITE',
             accountId: finalAccountId,
-            accessToken: token,
             name: functionArgs.name,
             pixelId: pixelId,
             retentionDays: functionArgs.retentionDays || 30,
@@ -3449,7 +3377,7 @@ Mas NUNCA mostre mensagens técnicas como "[Chama X]" - apenas faça as pergunta
           const audienceResponse = await fetch(`${supabaseUrl}/functions/v1/manage-custom-audiences`, {
             method: 'POST',
             headers: {
-              'Authorization': `Bearer ${userToken || supabaseServiceKey}`,
+              'Authorization': `Bearer ${userToken}`,
               'Content-Type': 'application/json',
               'apikey': supabaseServiceKey
             },
@@ -3539,21 +3467,6 @@ Mas NUNCA mostre mensagens técnicas como "[Chama X]" - apenas faça as pergunta
               }
             });
           }
-          // Get access token
-          const token = await getAccessToken(supabase, finalAccountId, authHeader);
-          if (!token) {
-            return new Response(JSON.stringify({
-              type: "text",
-              response: "⚠️ Não foi possível obter o token de acesso da conta.",
-              usage: data.usage
-            }), {
-              status: 200,
-              headers: {
-                ...corsHeaders,
-                'Content-Type': 'application/json'
-              }
-            });
-          }
           // Generate name if not provided
           const ratio = functionArgs.ratio || 1;
           const country = functionArgs.country || 'BR';
@@ -3561,7 +3474,6 @@ Mas NUNCA mostre mensagens técnicas como "[Chama X]" - apenas faça as pergunta
           const payload = {
             action: 'CREATE_LOOKALIKE',
             accountId: finalAccountId,
-            accessToken: token,
             name: audienceName,
             originAudienceId: functionArgs.originAudienceId,
             ratio: ratio / 100,
@@ -3571,7 +3483,7 @@ Mas NUNCA mostre mensagens técnicas como "[Chama X]" - apenas faça as pergunta
           const audienceResponse = await fetch(`${supabaseUrl}/functions/v1/manage-custom-audiences`, {
             method: 'POST',
             headers: {
-              'Authorization': `Bearer ${userToken || supabaseServiceKey}`,
+              'Authorization': `Bearer ${userToken}`,
               'Content-Type': 'application/json',
               'apikey': supabaseServiceKey
             },
@@ -3661,31 +3573,15 @@ Mas NUNCA mostre mensagens técnicas como "[Chama X]" - apenas faça as pergunta
               }
             });
           }
-          // Get access token
-          const token = await getAccessToken(supabase, finalAccountId, authHeader);
-          if (!token) {
-            return new Response(JSON.stringify({
-              type: "text",
-              response: "⚠️ Não foi possível obter o token de acesso da conta.",
-              usage: data.usage
-            }), {
-              status: 200,
-              headers: {
-                ...corsHeaders,
-                'Content-Type': 'application/json'
-              }
-            });
-          }
           const payload = {
             action: 'LIST',
             accountId: finalAccountId,
-            accessToken: token
           };
           console.log(`📊 [LADS-BRAIN] Listando públicos personalizados`);
           const audienceResponse = await fetch(`${supabaseUrl}/functions/v1/manage-custom-audiences`, {
             method: 'POST',
             headers: {
-              'Authorization': `Bearer ${userToken || supabaseServiceKey}`,
+              'Authorization': `Bearer ${userToken}`,
               'Content-Type': 'application/json',
               'apikey': supabaseServiceKey
             },
@@ -3770,7 +3666,7 @@ Mas NUNCA mostre mensagens técnicas como "[Chama X]" - apenas faça as pergunta
           const ruleResponse = await fetch(`${supabaseUrl}/functions/v1/manage-ad-rules`, {
             method: 'POST',
             headers: {
-              'Authorization': `Bearer ${userToken || supabaseServiceKey}`,
+              'Authorization': `Bearer ${userToken}`,
               'Content-Type': 'application/json',
               'apikey': supabaseServiceKey
             },
@@ -3852,10 +3748,7 @@ Mas NUNCA mostre mensagens técnicas como "[Chama X]" - apenas faça as pergunta
           const authHeader = req.headers.get('Authorization');
           const userToken = authHeader ? authHeader.replace('Bearer ', '') : '';
           const finalAccountId = globalAccountId || functionArgs.accountId;
-          const token = await getAccessToken(supabase, finalAccountId, authHeader);
-          // Get workspaceId from ad_accounts table
-          const { data: accountData } = await supabase.from('ad_accounts').select('workspace_id').eq('id', finalAccountId).single();
-          const workspaceId = accountData?.workspace_id;
+          const workspaceId = agencyCtx.workspaceId;
           if (!workspaceId || !finalAccountId) {
             return new Response(JSON.stringify({
               type: "text",
@@ -3979,7 +3872,7 @@ Mas NUNCA mostre mensagens técnicas como "[Chama X]" - apenas faça as pergunta
           const ruleResponse = await fetch(`${supabaseUrl}/functions/v1/manage-ad-rules`, {
             method: 'POST',
             headers: {
-              'Authorization': `Bearer ${userToken || supabaseServiceKey}`,
+              'Authorization': `Bearer ${userToken}`,
               'Content-Type': 'application/json',
               'apikey': supabaseServiceKey
             },
@@ -3988,7 +3881,6 @@ Mas NUNCA mostre mensagens técnicas como "[Chama X]" - apenas faça as pergunta
               ruleData,
               accountId: finalAccountId,
               workspaceId,
-              accessToken: token
             })
           });
           const result = await ruleResponse.json();
@@ -4060,18 +3952,16 @@ Mas NUNCA mostre mensagens técnicas como "[Chama X]" - apenas faça as pergunta
           const supabaseServiceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '';
           const authHeader = req.headers.get('Authorization');
           const userToken = authHeader ? authHeader.replace('Bearer ', '') : '';
-          const token = await getAccessToken(supabase, globalAccountId, authHeader);
           const ruleResponse = await fetch(`${supabaseUrl}/functions/v1/manage-ad-rules`, {
             method: 'POST',
             headers: {
-              'Authorization': `Bearer ${userToken || supabaseServiceKey}`,
+              'Authorization': `Bearer ${userToken}`,
               'Content-Type': 'application/json',
               'apikey': supabaseServiceKey
             },
             body: JSON.stringify({
               action: 'TOGGLE',
               ruleId: functionArgs.ruleId,
-              accessToken: token
             })
           });
           const result = await ruleResponse.json();
@@ -4144,18 +4034,16 @@ Mas NUNCA mostre mensagens técnicas como "[Chama X]" - apenas faça as pergunta
           const supabaseServiceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '';
           const authHeader = req.headers.get('Authorization');
           const userToken = authHeader ? authHeader.replace('Bearer ', '') : '';
-          const token = await getAccessToken(supabase, globalAccountId, authHeader);
           const ruleResponse = await fetch(`${supabaseUrl}/functions/v1/manage-ad-rules`, {
             method: 'POST',
             headers: {
-              'Authorization': `Bearer ${userToken || supabaseServiceKey}`,
+              'Authorization': `Bearer ${userToken}`,
               'Content-Type': 'application/json',
               'apikey': supabaseServiceKey
             },
             body: JSON.stringify({
               action: 'DELETE',
               ruleId: functionArgs.ruleId,
-              accessToken: token
             })
           });
           const result = await ruleResponse.json();
@@ -4224,13 +4112,10 @@ Mas NUNCA mostre mensagens técnicas como "[Chama X]" - apenas faça as pergunta
           const authHeader = req.headers.get('Authorization');
           const finalAccountId = globalAccountId || functionArgs.accountId;
           console.log(`🆔 [LADS-BRAIN] Buscando identidades para conta: ${finalAccountId}`);
-          const token = await getAccessToken(supabase, finalAccountId, authHeader);
-          if (!token) {
-            throw new Error("Token de acesso não encontrado. Por favor, reconecte sua conta do Facebook.");
-          }
+          const token = await getMetaToken();
           // 1. Buscar Páginas
-          const pagesUrl = `https://graph.facebook.com/v24.0/${finalAccountId.replace('act_', '')}/promotable_page_ids?access_token=${token}`;
-          const pagesResponse = await fetch(pagesUrl);
+          const pagesUrl = `https://graph.facebook.com/v24.0/${finalAccountId}/promotable_page_ids`;
+          const pagesResponse = await graphFetch(token, pagesUrl);
           const pagesData = await pagesResponse.json();
           if (pagesData.error) {
             throw new Error(`Erro Meta (Pages): ${pagesData.error.message}`);
@@ -4238,8 +4123,8 @@ Mas NUNCA mostre mensagens técnicas como "[Chama X]" - apenas faça as pergunta
           // Para cada ID de página, buscar o nome e detalhes
           const pageIds = pagesData.data || [];
           const pagesDetails = await Promise.all(pageIds.map(async (p)=>{
-            const detailsUrl = `https://graph.facebook.com/v24.0/${p.id}?fields=name,username,picture&access_token=${token}`;
-            const r = await fetch(detailsUrl);
+            const detailsUrl = `https://graph.facebook.com/v24.0/${p.id}?fields=name,username,picture`;
+            const r = await graphFetch(token, detailsUrl);
             const d = await r.json();
             return {
               id: d.id,
@@ -4248,8 +4133,8 @@ Mas NUNCA mostre mensagens técnicas como "[Chama X]" - apenas faça as pergunta
             };
           }));
           // 2. Buscar Instagram Accounts
-          const instaUrl = `https://graph.facebook.com/v24.0/${finalAccountId.replace('act_', '')}/instagram_accounts?fields=id,username,profile_pic&access_token=${token}`;
-          const instaResponse = await fetch(instaUrl);
+          const instaUrl = `https://graph.facebook.com/v24.0/${finalAccountId}/instagram_accounts?fields=id,username,profile_pic`;
+          const instaResponse = await graphFetch(token, instaUrl);
           const instaData = await instaResponse.json();
           if (instaData.error) {
             console.warn(`⚠️ [LADS-BRAIN] Erro ao buscar Instagram: ${instaData.error.message}`);
@@ -4361,7 +4246,7 @@ Mas NUNCA mostre mensagens técnicas como "[Chama X]" - apenas faça as pergunta
           const goalResponse = await fetch(`${supabaseUrl}/functions/v1/manage-client-goal`, {
             method: 'POST',
             headers: {
-              'Authorization': `Bearer ${userToken || supabaseServiceKey}`,
+              'Authorization': `Bearer ${userToken}`,
               'Content-Type': 'application/json',
               'apikey': supabaseServiceKey
             },
@@ -5056,7 +4941,7 @@ Por favor, use searchMetaGeo para resolver a localização primeiro.`;
                 const searchResponse = await fetch(`${supabaseUrl}/functions/v1/search-meta-geo`, {
                   method: 'POST',
                   headers: {
-                    'Authorization': `Bearer ${supabaseServiceKey}`,
+                    'Authorization': req.headers.get('Authorization') ?? '',
                     'Content-Type': 'application/json'
                   },
                   body: JSON.stringify({
@@ -5327,7 +5212,7 @@ Vou buscar as localizações corretas e continuar o processo.`;
                 const searchRes = await fetch(`${supabaseUrl}/functions/v1/search-meta-interests`, {
                   method: 'POST',
                   headers: {
-                    'Authorization': `Bearer ${supabaseServiceKey}`,
+                    'Authorization': req.headers.get('Authorization') ?? '',
                     'Content-Type': 'application/json'
                   },
                   body: JSON.stringify({
@@ -5525,34 +5410,13 @@ Vou buscar as localizações corretas e continuar o processo.`;
       if (functionName === 'createCampaignDraft') {
         console.log("🚀 [TOOL] Iniciando createCampaignDraft...");
         try {
-          // 1. Recuperação Segura do Token
+          // 1. Ambiente (o token da Meta é resolvido pelo create-meta-campaign)
           // @ts-ignore: Deno global
           const supabaseUrl = Deno.env.get('SUPABASE_URL') ?? '';
           // @ts-ignore: Deno global
           const supabaseServiceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '';
-          const supabaseClient = createClient(supabaseUrl, supabaseServiceKey, {
-            db: {
-              schema: 'ads'
-            }
-          });
           const authHeader = req.headers.get('Authorization');
           const userToken = authHeader ? authHeader.replace('Bearer ', '') : '';
-          // Obter user.id para getAccessToken
-          let userId = null;
-          if (authHeader) {
-            try {
-              const { data: { user }, error: userError } = await supabaseClient.auth.getUser(userToken);
-              if (!userError && user) {
-                userId = user.id;
-              }
-            } catch (error) {
-              console.error("❌ [TOOL] Erro ao obter user:", error);
-            }
-          }
-          const token = await getAccessToken(supabaseClient, null, authHeader);
-          if (!token) {
-            throw new Error(`Token do Facebook não encontrado para o usuário. Por favor, reconecte sua conta.`);
-          }
           // 2. Preparação do Payload
           const aiArgs = typeof functionArgs === 'string' ? JSON.parse(functionArgs) : functionArgs;
           // 🛡️ PHASE 3: Comprehensive validation with recovery messages
@@ -5770,10 +5634,9 @@ Vou buscar as localizações corretas e continuar o processo.`;
           console.log(`📸 [TOOL] Injecting defaults - Page: ${defaultPageId}, Instagram: ${defaultInstagramId}`);
           const payload = {
             mode: 'hierarchical',
-            accountId: globalAccountId || aiArgs.accountId,
-            apiAccountId: globalAccountId || aiArgs.accountId,
-            metaAccessToken: token,
-            accessToken: token,
+            accountId: globalAccountId,
+            // create-meta-campaign exige o nome no topo
+            name: aiArgs.campaign?.name,
             // 🔧 FIX: Pass instagram_actor_id and page_id at top level for create-meta-campaign
             instagram_actor_id: defaultInstagramId,
             page_id: defaultPageId,
@@ -5793,7 +5656,7 @@ Vou buscar as localizações corretas e continuar o processo.`;
           const createResponse = await fetch(`${supabaseUrl}/functions/v1/create-meta-campaign`, {
             method: 'POST',
             headers: {
-              'Authorization': `Bearer ${userToken || supabaseServiceKey}`,
+              'Authorization': `Bearer ${userToken}`,
               'Content-Type': 'application/json',
               'apikey': supabaseServiceKey
             },

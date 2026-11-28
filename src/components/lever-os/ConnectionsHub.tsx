@@ -5,21 +5,11 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
-import { Checkbox } from "@/components/ui/checkbox";
-import { Check, ExternalLink, Unlink, Loader2, Store, ShoppingCart, Zap, RefreshCw, AlertCircle, Search } from "lucide-react";
-import { cn } from "@/lib/utils";
+import { Check, ExternalLink, Unlink, Loader2, Store, Zap, RefreshCw, AlertCircle } from "lucide-react";
 import { supabase } from "@/integrations/supabase/client";
 import { useToast } from "@/hooks/use-toast";
 import { useDashboard } from "@/contexts/DashboardContext";
 import { LEVER_SHOPIFY_SCOPES_CSV } from "@/constants/shopifyScopes";
-
-interface AdAccount {
-    account_id: string;
-    name: string;
-    currency: string;
-    status: string;
-    business_name?: string;
-}
 
 interface ShopifyConnection {
     shopify_domain: string | null;
@@ -43,25 +33,16 @@ interface ClarityConnection {
 }
 
 interface ConnectionsHubProps {
-    onConnectionChange?: (type: 'meta' | 'shopify' | 'kartpanda', connected: boolean, data?: any) => void;
-    /** Página do cliente: mostra só o card da Shopify (Meta/CartPanda/Clarity ocultos). */
+    onConnectionChange?: (type: 'shopify' | 'kartpanda', connected: boolean, data?: any) => void;
+    /** Página do cliente: mostra só o card da Shopify (CartPanda/Clarity ocultos).
+     *  As contas da Meta da loja ficam em ClientMetaAccounts, via edge meta-client-accounts. */
     onlyShopify?: boolean;
 }
 
 export function ConnectionsHub({ onConnectionChange, onlyShopify = false }: ConnectionsHubProps) {
     const { toast } = useToast();
-    const { selectedClientId, clientData, refreshClients, workspaceId } = useDashboard();
+    const { selectedClientId, clientData, refreshClients } = useDashboard();
     const [searchParams, setSearchParams] = useSearchParams();
-
-    // Meta State
-    const [adAccounts, setAdAccounts] = useState<AdAccount[]>([]);
-    const [selectedAccounts, setSelectedAccounts] = useState<string[]>([]);
-    const [savedAccounts, setSavedAccounts] = useState<string[]>([]); // Track what's actually saved in DB
-    const [isLoadingAccounts, setIsLoadingAccounts] = useState(false);
-    const [accountsError, setAccountsError] = useState<string | null>(null);
-    const [isSaving, setIsSaving] = useState(false);
-    const [hasMetaConnection, setHasMetaConnection] = useState(false);
-    const [accountSearch, setAccountSearch] = useState("");
 
     // Shopify State - Real Integration
     const [shopifyDomain, setShopifyDomain] = useState("");
@@ -82,18 +63,9 @@ export function ConnectionsHub({ onConnectionChange, onlyShopify = false }: Conn
     const [isClarityLoading, setIsClarityLoading] = useState(false);
     const [clarityConnection, setClarityConnection] = useState<ClarityConnection | null>(null);
 
-    // Load ad accounts and client's selected accounts on mount
-    useEffect(() => {
-        if (workspaceId) loadAdAccounts();
-    }, [workspaceId]);
-
     // Sync local states with clientData from context
     useEffect(() => {
         if (clientData) {
-            const accounts = (clientData as any).selected_ad_accounts || [];
-            setSelectedAccounts(accounts);
-            setSavedAccounts(accounts);
-
             setShopifyConnection({
                 shopify_domain: (clientData as any).shopify_domain || null,
                 shopify_status: (clientData as any).shopify_status || 'disconnected',
@@ -163,76 +135,6 @@ export function ConnectionsHub({ onConnectionChange, onlyShopify = false }: Conn
             setSearchParams(newParams, { replace: true });
         }
     }, [searchParams]);
-
-    const loadAdAccounts = async () => {
-        setIsLoadingAccounts(true);
-        setAccountsError(null);
-
-        try {
-            console.log('[ConnectionsHub] Loading ad accounts for workspace:', workspaceId);
-
-            // First, get the Meta connection with access token filtered by workspace
-            let query = (supabase as any)
-                .from('fb_connections')
-                .select('id, name, access_token, status')
-                .eq('status', 'connected');
-
-            if (workspaceId) {
-                query = query.eq('workspace_id', workspaceId);
-            }
-
-            const { data: connections, error: connError } = await query.limit(1);
-
-            console.log('[ConnectionsHub] fb_connections result:', { count: connections?.length, error: connError?.message });
-
-            if (connError) throw connError;
-
-            if (!connections || connections.length === 0) {
-                setHasMetaConnection(false);
-                setAdAccounts([]);
-                console.log('[ConnectionsHub] No Meta connections found for this workspace');
-                return;
-            }
-
-            setHasMetaConnection(true);
-            const accessToken = connections[0].access_token;
-
-            if (!accessToken) {
-                setAccountsError('Token de acesso nao encontrado');
-                console.error('[ConnectionsHub] Connection exists but token is empty');
-                return;
-            }
-
-            console.log('[ConnectionsHub] Token found, calling list-ad-accounts...');
-
-            // Call the edge function to list ad accounts
-            const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
-            const response = await fetch(`${supabaseUrl}/functions/v1/list-ad-accounts`, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                },
-                body: JSON.stringify({ accessToken })
-            });
-
-            const data = await response.json();
-            console.log('[ConnectionsHub] list-ad-accounts response:', { accountsCount: data.accounts?.length, error: data.error });
-
-            if (data.error) {
-                throw new Error(data.error);
-            }
-
-            setAdAccounts(data.accounts || []);
-        } catch (error: any) {
-            console.error('[ConnectionsHub] Error loading ad accounts:', error);
-            setAccountsError(error.message || 'Erro ao carregar contas');
-        } finally {
-            setIsLoadingAccounts(false);
-        }
-    };
-
-    // Removed loadClientSelectedAccounts, loadShopifyConnection, loadCartPandaConnection
-    // They are now handled by the useEffect syncing with clientData from DashboardContext
 
     const handleCartPandaConnect = async () => {
         if (!cartpandaStoreSlug.trim() || !cartpandaBearerToken.trim()) {
@@ -461,95 +363,6 @@ export function ConnectionsHub({ onConnectionChange, onlyShopify = false }: Conn
 
     const isClarityConnected = clarityConnection?.clarity_status === 'connected';
 
-    const handleToggleAccount = (accountId: string) => {
-        setSelectedAccounts(prev => {
-            if (prev.includes(accountId)) {
-                return prev.filter(id => id !== accountId);
-            } else {
-                return [...prev, accountId];
-            }
-        });
-    };
-
-    const handleSaveSelectedAccounts = async () => {
-        if (!selectedClientId) {
-            toast({
-                title: "Cliente nao selecionado",
-                description: "Selecione um cliente antes de salvar",
-                variant: "destructive"
-            });
-            return;
-        }
-
-        setIsSaving(true);
-        try {
-            const { error } = await (supabase as any)
-                .from('agency_clients')
-                .update({ selected_ad_accounts: selectedAccounts })
-                .eq('id', selectedClientId);
-
-            if (error) throw error;
-
-            // Trigger background sync for each selected account
-            if (selectedAccounts.length > 0) {
-                console.log(`[ConnectionsHub] Disparando sync para ${selectedAccounts.length} contas...`);
-                Promise.allSettled(selectedAccounts.map(accountId =>
-                    supabase.functions.invoke('sync-meta-campaigns', {
-                        body: { accountId, force: true }
-                    })
-                )).then(results => {
-                    console.log('[ConnectionsHub] Resultados do sync:', results);
-                });
-            }
-
-            // Update saved accounts state
-            setSavedAccounts([...selectedAccounts]);
-
-            toast({
-                title: "Contas vinculadas!",
-                description: `${selectedAccounts.length} conta(s) de anuncio vinculada(s) ao cliente.`
-            });
-            onConnectionChange?.('meta', selectedAccounts.length > 0, { accounts: selectedAccounts });
-            refreshClients();
-        } catch (error: any) {
-            toast({
-                title: "Erro ao salvar",
-                description: error.message,
-                variant: "destructive"
-            });
-        } finally {
-            setIsSaving(false);
-        }
-    };
-
-    const handleClearSelection = async () => {
-        if (!selectedClientId) return;
-
-        setIsSaving(true);
-        try {
-            const { error } = await (supabase as any)
-                .from('agency_clients')
-                .update({ selected_ad_accounts: [] })
-                .eq('id', selectedClientId);
-
-            if (error) throw error;
-
-            setSelectedAccounts([]);
-            setSavedAccounts([]);
-            toast({ title: "Contas desvinculadas" });
-            onConnectionChange?.('meta', false);
-            refreshClients();
-        } catch (error: any) {
-            toast({
-                title: "Erro ao desvincular",
-                description: error.message,
-                variant: "destructive"
-            });
-        } finally {
-            setIsSaving(false);
-        }
-    };
-
     // Save Shopify credentials (domain, client_id, client_secret)
     const handleShopifySaveCredentials = async () => {
         if (!shopifyDomain.trim() || !shopifyClientId.trim() || !shopifyClientSecret.trim() || !selectedClientId) {
@@ -664,219 +477,7 @@ export function ConnectionsHub({ onConnectionChange, onlyShopify = false }: Conn
         <div className="space-y-8 animate-in fade-in slide-in-from-bottom-4 duration-700">
             {/* Header Removed */}
 
-            <div className={`grid grid-cols-1 ${onlyShopify ? "max-w-3xl" : "lg:grid-cols-2"} gap-8`}>
-
-                {/* Meta Ads Connection */}
-                {!onlyShopify && (
-                <Card className="group relative overflow-hidden border-border/40 transition-all duration-300">
-
-                    <CardHeader className="pb-6">
-                        <div className="flex items-center justify-between">
-                            <div className="flex items-center gap-4">
-                                <div className="w-12 h-12 rounded-2xl bg-blue-500/10 flex items-center justify-center border border-blue-500/20">
-                                    <svg className="w-6 h-6" viewBox="0 0 24 24" fill="#1877F2">
-                                        <path d="M12 2C6.477 2 2 6.477 2 12c0 4.991 3.657 9.128 8.438 9.879V14.89h-2.54V12h2.54V9.797c0-2.506 1.492-3.89 3.777-3.89 1.094 0 2.238.195 2.238.195v2.46h-1.26c-1.243 0-1.63.771-1.63 1.562V12h2.773l-.443 2.89h-2.33v6.989C18.343 21.129 22 16.99 22 12c0-5.523-4.477-10-10-10z" />
-                                    </svg>
-                                </div>
-                                <div className="space-y-0.5">
-                                    <CardTitle className="text-lg font-bold">Meta Ads</CardTitle>
-                                    <CardDescription className="text-xs font-medium uppercase tracking-widest opacity-70">Contas de Anúncio</CardDescription>
-                                </div>
-                            </div>
-                            {hasMetaConnection ? (
-                                <Badge variant="secondary" className="bg-emerald-500/10 text-emerald-600 border-emerald-500/20 text-[10px] font-bold uppercase tracking-wider">
-                                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 mr-2 animate-pulse" />
-                                    Conectado
-                                </Badge>
-                            ) : (
-                                <Badge variant="outline" className="bg-amber-500/5 text-amber-600 border-amber-500/20 text-[10px] font-bold uppercase tracking-wider">
-                                    <AlertCircle className="w-3 h-3 mr-1.5" />
-                                    Pendente
-                                </Badge>
-                            )}
-                        </div>
-                    </CardHeader>
-
-                    <CardContent className="space-y-6">
-                        {isLoadingAccounts ? (
-                            <div className="flex flex-col items-center justify-center py-12 gap-3">
-                                <Loader2 className="w-8 h-8 animate-spin text-blue-500/50" />
-                                <span className="text-xs font-medium text-muted-foreground animate-pulse">Sincronizando contas...</span>
-                            </div>
-                        ) : !hasMetaConnection ? (
-                            <div className="flex flex-col items-center justify-center py-10 text-center space-y-4 px-4 bg-muted/30 rounded-2xl border border-dashed border-border/60">
-                                <div className="w-16 h-16 rounded-full bg-amber-500/10 flex items-center justify-center mb-2">
-                                    <Zap className="w-8 h-8 text-amber-500" />
-                                </div>
-                                <div className="space-y-1">
-                                    <p className="text-sm font-bold">Conexão Necessária</p>
-                                    <p className="text-xs text-muted-foreground max-w-[240px]">
-                                        Você precisa conectar sua conta Meta Business na central de conexões.
-                                    </p>
-                                </div>
-                                <Button
-                                    variant="outline"
-                                    size="sm"
-                                    className="rounded-full shadow-sm hover:bg-background"
-                                    onClick={() => window.location.href = '/connections?action=connect'}
-                                >
-                                    Ir para Central de Conexões
-                                    <ExternalLink className="w-3.5 h-3.5 ml-2" />
-                                </Button>
-                            </div>
-                        ) : accountsError ? (
-                            <div className="flex flex-col items-center justify-center py-10 text-center space-y-4 px-4 bg-red-500/5 rounded-2xl border border-red-500/10">
-                                <AlertCircle className="w-10 h-10 text-red-500/50" />
-                                <p className="text-sm font-medium text-red-600">{accountsError}</p>
-                                <Button variant="outline" size="sm" onClick={loadAdAccounts} className="rounded-full">
-                                    <RefreshCw className="w-3 h-3 mr-2" />
-                                    Tentar Novamente
-                                </Button>
-                            </div>
-                        ) : adAccounts.length === 0 ? (
-                            <div className="flex flex-col items-center justify-center py-10 text-center space-y-4 bg-muted/20 rounded-2xl">
-                                <p className="text-sm text-muted-foreground font-medium">Nenhuma conta de anúncio encontrada.</p>
-                                <Button variant="outline" size="sm" onClick={loadAdAccounts} className="rounded-full">
-                                    <RefreshCw className="w-3.5 h-3.5 mr-2" />
-                                    Recarregar
-                                </Button>
-                            </div>
-                        ) : (
-                            <div className="space-y-4">
-                                <div className="flex items-center justify-between">
-                                    <Label className="text-[10px] font-black uppercase tracking-widest text-muted-foreground/80">
-                                        Lista de Contas
-                                    </Label>
-                                    <button
-                                        onClick={loadAdAccounts}
-                                        className="text-primary hover:text-primary/80 transition-colors p-1"
-                                    >
-                                        <RefreshCw className="w-3.5 h-3.5" />
-                                    </button>
-                                </div>
-
-                                <div className="relative">
-                                    <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground pointer-events-none" />
-                                    <Input
-                                        type="text"
-                                        placeholder="Buscar por nome ou BM..."
-                                        value={accountSearch}
-                                        onChange={(e) => setAccountSearch(e.target.value)}
-                                        className="pl-9 h-9 text-sm bg-background border-border/50 rounded-lg"
-                                    />
-                                </div>
-
-                                {(() => {
-                                    const q = accountSearch.trim().toLowerCase();
-                                    const filtered = q
-                                        ? adAccounts.filter(a =>
-                                            a.name.toLowerCase().includes(q) ||
-                                            (a.business_name || '').toLowerCase().includes(q) ||
-                                            a.account_id.includes(q)
-                                        )
-                                        : adAccounts;
-                                    if (filtered.length === 0) {
-                                        return (
-                                            <div className="py-6 text-center text-xs text-muted-foreground">
-                                                Nenhuma conta encontrada para "{accountSearch}".
-                                            </div>
-                                        );
-                                    }
-                                    return (
-                                <div className="space-y-2 max-h-[320px] overflow-y-auto pr-2 custom-scrollbar">
-                                    {filtered.map(account => {
-                                        const isSelected = selectedAccounts.includes(account.account_id);
-                                        const isSaved = savedAccounts.includes(account.account_id);
-                                        return (
-                                            <div
-                                                key={account.account_id}
-                                                className={cn(
-                                                    "group/item flex items-center gap-4 p-4 rounded-xl border transition-all cursor-pointer relative",
-                                                    isSelected
-                                                        ? "bg-blue-500/[0.03] border-blue-500/30 ring-1 ring-blue-500/10"
-                                                        : "bg-background border-border/50 hover:border-border hover:bg-muted/10",
-                                                    account.status !== 'ACTIVE' && "opacity-50"
-                                                )}
-                                                onClick={() => account.status === 'ACTIVE' && handleToggleAccount(account.account_id)}
-                                            >
-                                                <div className={cn(
-                                                    "w-5 h-5 rounded-md border-2 flex items-center justify-center transition-all",
-                                                    isSelected ? "bg-blue-600 border-blue-600" : "border-border/80"
-                                                )}>
-                                                    {isSelected && <Check className="w-3.5 h-3.5 text-white stroke-[3px]" />}
-                                                </div>
-
-                                                <div className="flex-1 min-w-0">
-                                                    <div className="flex items-center gap-2 mb-0.5">
-                                                        <span className="text-sm font-bold truncate">{account.name}</span>
-                                                        {isSaved && (
-                                                            <div className="w-1.5 h-1.5 rounded-full bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.5)]" />
-                                                        )}
-                                                    </div>
-                                                    <div className="flex items-center gap-3 text-[10px] text-muted-foreground font-semibold">
-                                                        <span className="uppercase">{account.currency}</span>
-                                                        <span className="opacity-30">•</span>
-                                                        <span className="tabular-nums">{account.account_id}</span>
-                                                        {account.business_name && (
-                                                            <>
-                                                                <span className="opacity-30">•</span>
-                                                                <span className="truncate opacity-70 italic font-medium">{account.business_name}</span>
-                                                            </>
-                                                        )}
-                                                    </div>
-                                                </div>
-
-                                                <div className={cn(
-                                                    "h-2 w-2 rounded-full",
-                                                    account.status === 'ACTIVE' ? "bg-emerald-500" : "bg-muted-foreground/30"
-                                                )} />
-                                            </div>
-                                        );
-                                    })}
-                                </div>
-                                    );
-                                })()}
-
-                                {/* Save/Clear Bar */}
-                                {(selectedAccounts.length > 0 || savedAccounts.length > 0) && (
-                                    <div className="flex items-center gap-3 pt-4 border-t border-border/50">
-                                        {JSON.stringify(selectedAccounts.sort()) !== JSON.stringify(savedAccounts.sort()) ? (
-                                            <Button
-                                                onClick={handleSaveSelectedAccounts}
-                                                disabled={isSaving}
-                                                className="flex-1 rounded-xl bg-blue-600 hover:bg-blue-700 font-bold"
-                                            >
-                                                {isSaving ? (
-                                                    <Loader2 className="w-4 h-4 animate-spin mr-2" />
-                                                ) : (
-                                                    <Zap className="w-4 h-4 mr-2" />
-                                                )}
-                                                Sincronizar {selectedAccounts.length} Contas
-                                            </Button>
-                                        ) : (
-                                            <div className="flex-1 flex items-center justify-center gap-2 py-2 text-xs font-bold text-emerald-600 bg-emerald-500/5 rounded-xl border border-emerald-500/20">
-                                                <Check className="w-3.5 h-3.5" />
-                                                Configuração Salva
-                                            </div>
-                                        )}
-                                        {savedAccounts.length > 0 && (
-                                            <Button
-                                                variant="ghost"
-                                                size="icon"
-                                                onClick={handleClearSelection}
-                                                disabled={isSaving}
-                                                className="h-10 w-10 text-muted-foreground hover:text-red-500 hover:bg-red-500/5 transition-colors"
-                                            >
-                                                <Unlink className="w-4 h-4" />
-                                            </Button>
-                                        )}
-                                    </div>
-                                )}
-                            </div>
-                        )}
-                    </CardContent>
-                </Card>
-                )}
+            <div className="grid grid-cols-1 max-w-3xl gap-8">
 
                 {/* Shopify & CartPanda Integrated Card Stack */}
                 <div className="space-y-8">
