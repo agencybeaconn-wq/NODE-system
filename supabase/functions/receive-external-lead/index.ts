@@ -45,6 +45,8 @@ const ROTULOS = {
         "loja": "Loja completa",
         "motion": "Vídeos em motion",
         "edicao": "Edição de página ou loja",
+        "trafego-ecommerce": "Tráfego pago pra loja online",
+        "trafego-local": "Tráfego pago pra negócio local",
     },
     dificuldade: {
         "pagina-nao-vende": "Meu anúncio leva pra uma página que não vende",
@@ -82,7 +84,7 @@ const digitos = (s: string) => s.replace(/\D/g, "");
 
 const Lead = z.object({
     area: z.enum(chaves(ROTULOS.area)),
-    produtos: z.array(z.enum(chaves(ROTULOS.produtos))).min(1).max(5),
+    produtos: z.array(z.enum(chaves(ROTULOS.produtos))).min(1).max(7),
     dificuldade: z.enum(chaves(ROTULOS.dificuldade)),
     faturamento: z.enum(chaves(ROTULOS.faturamento)),
     decisor: z.enum(chaves(ROTULOS.decisor)),

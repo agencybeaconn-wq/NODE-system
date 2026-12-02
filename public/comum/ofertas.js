@@ -10,13 +10,16 @@
 
   // Cada anúncio abre a página com ?p=<produto>: o rótulo do herói repete o anúncio e o produto já vem marcado no formulário.
   const ROTULOS = {
-    lp: 'Página de oferta com 35% off na Black Friday',
-    site: 'Site com 35% off na Black Friday',
-    loja: 'Loja completa com 35% off na Black Friday',
-    motion: 'Vídeos em motion com 35% off na Black Friday',
+    lp: 'Página de oferta com 35% off no Natal',
+    site: 'Site com 35% off no Natal',
+    loja: 'Loja completa com 35% off no Natal',
+    motion: 'Vídeos em motion com 35% off no Natal',
+    'trafego-ecommerce': 'Tráfego pago pra loja online',
+    'trafego-local': 'Tráfego pago pra negócio local',
   };
 
   const pagina = document.body;
+
   const reduzido = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   // Quem pediu menos movimento não recebe vídeo tocando sozinho.
   if (reduzido) document.querySelectorAll('video[autoplay]').forEach((v) => { v.removeAttribute('autoplay'); v.pause(); });
@@ -32,7 +35,7 @@
       vistos.unobserve(e.target);
       rastrear('ViewContent', { content_name: e.target.closest('section').id, content_type: 'servico' });
     }), { threshold: .6 });
-    document.querySelectorAll('#lojas .cabeca, #sites .cabeca, #paginas .cabeca, #motion .cabeca').forEach((c) => vistos.observe(c));
+    document.querySelectorAll('#lojas .cabeca, #sites .cabeca, #paginas .cabeca, #motion .cabeca, #trafego .cabeca').forEach((c) => vistos.observe(c));
   }
 
   // Só um motion toca por vez: dar play num pausa os outros.
