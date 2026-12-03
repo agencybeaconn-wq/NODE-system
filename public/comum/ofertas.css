@@ -386,7 +386,7 @@ s { text-decoration-thickness: 1.5px; }
 
 /* Natal: gorro no logo do topo e enfeites pendurados no herói. Só decoração, nada clicável. */
 .logo-natal { position: relative; display: block; }
-.gorro { position: absolute; width: 26px; left: -11px; top: -15px; transform: rotate(-22deg); pointer-events: none; }
+.gorro { position: absolute; width: 26px; right: -11px; top: -15px; transform: scaleX(-1) rotate(-22deg); pointer-events: none; }
 .enfeites { position: absolute; z-index: -1; top: 0; right: 6%; width: 170px; color: var(--borda-forte); pointer-events: none; }
 .enfeite { transform-box: fill-box; transform-origin: 50% 0; animation: balancar 5s ease-in-out infinite alternate; }
 .e2 { animation-duration: 6.4s; animation-delay: -2s; }
