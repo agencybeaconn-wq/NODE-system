@@ -32,6 +32,17 @@ function resposta(obs: string | null, rotulo: string): string | null {
     return linha ? linha.slice(rotulo.length + 2) : null;
 }
 
+// Qualificação pelo prazo que o lead respondeu: quem quer começar já vem primeiro.
+type Temperatura = "quente" | "morno" | "frio";
+const TEMPERATURA: Record<string, Temperatura> = { "Esta semana": "quente", "Até o Natal": "morno" };
+const ORDEM_TEMP: Record<Temperatura, number> = { quente: 0, morno: 1, frio: 2 };
+const ROTULO_TEMP: Record<Temperatura, { texto: string; classe: string }> = {
+    quente: { texto: "Quente", classe: "border-amber-500/40 bg-amber-500/15 text-amber-500" },
+    morno: { texto: "Morno", classe: "border-sky-500/30 bg-sky-500/10 text-sky-400" },
+    frio: { texto: "Frio", classe: "border-border bg-secondary/50 text-muted-foreground" },
+};
+const temperatura = (l: CrmLead): Temperatura => TEMPERATURA[resposta(l.observations, "Quando quer começar") ?? ""] ?? "frio";
+
 const brl = (v: number) => v.toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
 const data = (iso: string) => new Date(iso).toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
 
@@ -56,12 +67,12 @@ export function TrafegoLeads({ leads, onEditLead }: { leads: CrmLead[]; onEditLe
 
     const porLead = useMemo(() => new Map((resultados.data ?? []).map((r) => [r.crm_lead_id, r])), [resultados.data]);
     const doFormulario = useMemo(() => leads.filter((l) => l.utm_source === ORIGEM_FORMULARIO)
-        .sort((a, b) => b.created_at.localeCompare(a.created_at)), [leads]);
+        .sort((a, b) => ORDEM_TEMP[temperatura(a)] - ORDEM_TEMP[temperatura(b)] || b.created_at.localeCompare(a.created_at)), [leads]);
     const contagem = useMemo(() => {
-        const c = { pendentes: 0, fechou: 0, perdido: 0, receita: 0 };
+        const c = { pendentes: 0, fechou: 0, perdido: 0, receita: 0, quente: 0, morno: 0, frio: 0 };
         for (const l of doFormulario) {
             const r = porLead.get(l.id);
-            if (!r) c.pendentes++; else { c[r.outcome]++; if (r.outcome === "fechou") c.receita += r.value ?? 0; }
+            if (!r) { c.pendentes++; c[temperatura(l)]++; } else { c[r.outcome]++; if (r.outcome === "fechou") c.receita += r.value ?? 0; }
         }
         return c;
     }, [doFormulario, porLead]);
@@ -106,6 +117,13 @@ export function TrafegoLeads({ leads, onEditLead }: { leads: CrmLead[]; onEditLe
                         </button>
                     ))}
                 </div>
+                {filtro === "pendentes" && contagem.pendentes > 0 && (
+                    <span className="flex items-center gap-1.5 text-xs">
+                        {(["quente", "morno", "frio"] as const).map((t) => (
+                            <span key={t} className={cn("rounded-full border px-2.5 py-1 font-medium tabular-nums", ROTULO_TEMP[t].classe)}>{contagem[t]} {ROTULO_TEMP[t].texto.toLowerCase()}{contagem[t] === 1 ? "" : "s"}</span>
+                        ))}
+                    </span>
+                )}
                 {contagem.fechou > 0 && <span className="text-sm text-muted-foreground">Faturado pelo tráfego: <strong className="text-foreground tabular-nums">{brl(contagem.receita)}</strong></span>}
             </div>
 
@@ -124,20 +142,21 @@ export function TrafegoLeads({ leads, onEditLead }: { leads: CrmLead[]; onEditLe
                             const r = porLead.get(l.id);
                             const zap = linkWhatsApp(l.phone, { texto: `Oi ${l.name.split(" ")[0]}! Aqui é da NODE. Vi que você preencheu nosso formulário de Natal. Bora conversar?` });
                             const quando = resposta(l.observations, "Quando quer começar");
+                            const temp = ROTULO_TEMP[temperatura(l)];
+                            const vende = resposta(l.observations, "Já vende online");
                             return (
-                                <li key={l.id} className="flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-3 transition-colors hover:bg-secondary/30">
-                                    <div className="min-w-[180px] flex-1">
+                                <li key={l.id} className="grid grid-cols-1 items-center gap-x-6 gap-y-2 px-4 py-3 transition-colors hover:bg-secondary/30 lg:grid-cols-[minmax(170px,1fr)_minmax(260px,1.4fr)_auto]">
+                                    <div className="min-w-0">
                                         <div className="font-semibold tracking-tight">{l.name}</div>
                                         <div className="text-xs text-muted-foreground tabular-nums">{data(l.created_at)} · {l.phone}</div>
                                     </div>
-                                    <div className="min-w-[220px] flex-[2] text-sm">
-                                        <div><span className="text-muted-foreground">Quer:</span> {l.product_interest ?? "não informado"}</div>
-                                        <div className="text-muted-foreground">
-                                            <span className={cn(quando === "Esta semana" && "font-medium text-amber-500")}>{quando ?? "sem prazo"}</span>
-                                            {" · "}vende online: {resposta(l.observations, "Já vende online") ?? "?"}
-                                        </div>
+                                    <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-xs">
+                                        {!r && <span className={cn("rounded-full border px-2.5 py-1 font-semibold", temp.classe)}>{temp.texto}</span>}
+                                        <span className="rounded-full border border-border bg-secondary/40 px-2.5 py-1 font-medium text-foreground">{l.product_interest ?? "Não informado"}</span>
+                                        <span className="rounded-full border border-border px-2.5 py-1 text-muted-foreground">{quando ?? "Sem prazo"}</span>
+                                        <span className="rounded-full border border-border px-2.5 py-1 text-muted-foreground">{vende === "Sim" ? "Já vende online" : vende ? "Ainda não vende" : "Vende: ?"}</span>
                                     </div>
-                                    <div className="flex items-center gap-2">
+                                    <div className="flex flex-wrap items-center gap-2 lg:justify-end">
                                         {r ? (
                                             <span className="text-sm">
                                                 {r.outcome === "fechou"

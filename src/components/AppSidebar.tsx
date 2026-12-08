@@ -99,6 +99,7 @@ import {
   DevicePhoneMobileIcon,
   ViewfinderCircleIcon,
   InboxArrowDownIcon,
+  MegaphoneIcon,
 } from "@heroicons/react/24/outline";
 // Variantes preenchidas pro item ATIVO (padrão iOS: outline em repouso, solid ativo)
 import {
@@ -113,6 +114,7 @@ import {
   DevicePhoneMobileIcon as DevicePhoneMobileSolid,
   ViewfinderCircleIcon as ViewfinderCircleSolid,
   InboxArrowDownIcon as InboxArrowDownSolid,
+  MegaphoneIcon as MegaphoneSolid,
 } from "@heroicons/react/24/solid";
 import { useRadarAccess } from "@/hooks/useRadarAccess";
 
@@ -139,15 +141,15 @@ interface MenuItem {
 const mainMenuItems: MenuItem[] = [
   // ─── Seção: Agência ───
   { section: 'agency', title: "Demandas", transKey: "sidebar.tasks", url: "/tasks", icon: ClipboardDocumentListIcon },
-  // Histórico das solicitações abertas por clientes (cada uma já vira card em Demandas).
-  { section: 'agency', title: "Solicitações", transKey: "sidebar.request_demand", url: "/solicitacoes", icon: InboxArrowDownIcon },
+  // Solicitações e Aplicativos saíram do menu (08/12/2026, pedido do JV); as rotas continuam no ar.
   { section: 'agency', title: "Prioridades", transKey: "sidebar.priorities", url: "/prioridades", icon: FlagIcon },
   { section: 'agency', title: "Comercial", transKey: "sidebar.crm", url: "/comercial", icon: DocumentTextIcon },
+  // Leads do formulário da Meta com o fim do funil (Fechou manda a venda pra Meta).
+  { section: 'agency', title: "Tráfego", transKey: "sidebar.traffic", url: "/trafego", icon: MegaphoneIcon },
   // Radar: só pra quem tem radar_can_view() no banco (filtro abaixo).
   { section: 'agency', title: "Radar", transKey: "sidebar.radar", url: "/radar", icon: ViewfinderCircleIcon },
   // Clientes vira item único (dropdown removido a pedido) — vai pra lista.
   { section: 'agency', title: "Clientes", transKey: "sidebar.clients", url: "/clients", icon: UserGroupIcon },
-  { section: 'agency', title: "Aplicativos", transKey: "sidebar.apps", url: "/aplicativos", icon: DevicePhoneMobileIcon },
 
   // ─── Seção: Gestão e Ajustes ───
   { section: 'management', title: "Financeiro Agência", transKey: "sidebar.financial_agency", url: "/financeiro", icon: WalletIcon },
@@ -257,6 +259,7 @@ export function AppSidebar() {
       'sidebar.tracking': 'tracking',
       'sidebar.smart_data': 'analytics',
       'sidebar.crm': 'crm',
+      'sidebar.traffic': 'crm',
       'sidebar.timeline': 'demands',
       'sidebar.tools': 'demands',
       'sidebar.google_calendar': 'google_tools',
@@ -320,6 +323,7 @@ export function AppSidebar() {
     [DevicePhoneMobileIcon, DevicePhoneMobileSolid],
     [ViewfinderCircleIcon, ViewfinderCircleSolid],
     [InboxArrowDownIcon, InboxArrowDownSolid],
+    [MegaphoneIcon, MegaphoneSolid],
   ]);
 
   const renderIcon = (Icon: IconComponent, className?: string, active = false) => {

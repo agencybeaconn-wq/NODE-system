@@ -32,6 +32,7 @@ const SettingsPage = lazy(() => import("./pages/SettingsPage"));
 const Financeiro = lazy(() => import("./pages/Financeiro"));
 const FinanceiroAcademy = lazy(() => import("./pages/FinanceiroAcademy"));
 const Comercial = lazy(() => import("./pages/Comercial"));
+const Trafego = lazy(() => import("./pages/Trafego"));
 const RadarPage = lazy(() => import("./pages/RadarPage"));
 const RankingClientes = lazy(() => import("./pages/RankingClientes"));
 const Clients = lazy(() => import("./pages/Clients"));
@@ -502,6 +503,16 @@ export default function AppSistema() {
                                   <ProtectedRoute requiredFeature="crm">
                                     <DashboardLayout>
                                       <Comercial />
+                                    </DashboardLayout>
+                                  </ProtectedRoute>
+                                }
+                              />
+                              <Route
+                                path="/trafego"
+                                element={
+                                  <ProtectedRoute requiredFeature="crm">
+                                    <DashboardLayout>
+                                      <Trafego />
                                     </DashboardLayout>
                                   </ProtectedRoute>
                                 }
