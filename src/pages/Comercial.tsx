@@ -3,7 +3,7 @@ import { useDashboard } from "@/contexts/DashboardContext";
 import { usePermissions } from "@/contexts/PermissionsContext";
 import { useAuth } from "@/contexts/AuthContext";
 import { useAgencyTeam } from "@/hooks/useAgencyTeam";
-import { Plus, Trash2, AlertTriangle, Trophy, TrendingUp, Settings, Phone, Check, PhoneCall, Columns3, Radar } from "lucide-react";
+import { Plus, Trash2, AlertTriangle, Trophy, TrendingUp, Settings, Phone, Check, PhoneCall, Columns3, Radar, Megaphone } from "lucide-react";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { CallMode, PlacarDoDia } from "@/components/crm/CallMode";
 import { ImportarDoRadar } from "@/components/crm/ImportarDoRadar";
@@ -19,6 +19,7 @@ import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { LeadKanban } from "@/components/crm/LeadKanban";
 import { LeadModal } from "@/components/crm/LeadModal";
+import { TrafegoLeads } from "@/components/crm/TrafegoLeads";
 import { ClientRankingModal } from "@/components/financial/ClientRankingModal";
 import { supabase } from "@/integrations/supabase/client";
 import { toast } from "sonner";
@@ -78,7 +79,7 @@ export interface CrmLead {
     last_outcome?: string | null;
 }
 
-type Visao = "ligar" | "kanban";
+type Visao = "ligar" | "kanban" | "trafego";
 const TODOS = "__todos__";
 const SEM = "__sem__";
 const MEUS = "__meus__";
@@ -93,7 +94,8 @@ const origemDoLead = (l: { utm_source?: string | null; landing_page?: string | n
 
 const lerVisao = (): Visao => {
     try {
-        return localStorage.getItem("crm_visao") === "kanban" ? "kanban" : "ligar";
+        const v = localStorage.getItem("crm_visao");
+        return v === "kanban" || v === "trafego" ? v : "ligar";
     } catch {
         return "ligar";
     }
@@ -371,7 +373,7 @@ export default function Comercial() {
             <div className="mb-4 flex shrink-0 flex-col gap-3">
                 <div className="flex flex-wrap items-center gap-2">
                     <div className="inline-flex rounded-xl border border-border bg-secondary/40 p-1" role="tablist" aria-label="Visão">
-                        {([["ligar", "Ligar"], ["kanban", "Kanban"]] as const).map(([v, rotulo]) => (
+                        {([["ligar", "Ligar"], ["kanban", "Kanban"], ["trafego", "Tráfego"]] as const).map(([v, rotulo]) => (
                             <button
                                 key={v}
                                 type="button"
@@ -383,7 +385,7 @@ export default function Comercial() {
                                     visao === v ? "bg-foreground text-background" : "text-muted-foreground hover:text-foreground",
                                 )}
                             >
-                                {v === "ligar" ? <PhoneCall className="h-3.5 w-3.5" /> : <Columns3 className="h-3.5 w-3.5" />}{rotulo}
+                                {v === "ligar" ? <PhoneCall className="h-3.5 w-3.5" /> : v === "kanban" ? <Columns3 className="h-3.5 w-3.5" /> : <Megaphone className="h-3.5 w-3.5" />}{rotulo}
                             </button>
                         ))}
                     </div>
@@ -433,6 +435,10 @@ export default function Comercial() {
                         onChanged={() => fetchData(false)}
                         onEditLead={handleEditLead}
                     />
+                </div>
+            ) : visao === "trafego" ? (
+                <div className="min-h-[560px] flex-1 lg:h-[calc(100vh-17rem)] lg:flex-none">
+                    <TrafegoLeads leads={leads} onEditLead={handleEditLead} />
                 </div>
             ) : (
             <div className="flex-1 overflow-x-auto overflow-y-hidden pb-6">
